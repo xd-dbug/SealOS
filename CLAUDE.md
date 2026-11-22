@@ -347,6 +347,8 @@ the user rather than assuming.
   understands the approach. This also governs subagents: don't delegate to
   `kernel-feature-implementer` (which writes code) unless the user has explicitly asked for the
   code to be written; `kernel-concept-explainer` fits teaching mode.
+- Leave the `🤖 Generated with Claude Code` comment out of pull requests.
+
 
 ## Available subagents
 
