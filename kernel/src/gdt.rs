@@ -10,6 +10,42 @@ use lazy_static::lazy_static;
 /// `#DF` entries at the same slot this module populates.
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
+/// IST slot for NMI. IF=0 doesn't mask an NMI, so one can arrive in the two
+/// windows where `syscall::syscall_entry` runs at CPL 0 on the *user's* RSP
+/// (design-review item 30). A CPL 0 -> CPL 0 delivery doesn't switch stacks,
+/// so without an IST the CPU would push its frame onto whatever Ring 3 left
+/// in RSP. The IST makes the CPU load a known-good stack instead.
+pub const NMI_IST_INDEX: u16 = 1;
+
+/// IST slot for `#MC`, for the same reason as `NMI_IST_INDEX`: IF doesn't
+/// mask it either.
+pub const MACHINE_CHECK_IST_INDEX: u16 = 2;
+
+/// Bytes in each IST stack. Generous because the handlers that run on them
+/// panic (`#DF`, `#MC`), and the panic path formats the stack frame.
+const IST_STACK_SIZE: usize = 4096 * 5;
+
+/// Top of a fresh, zeroed IST stack. A macro rather than a function so that
+/// each use expands to its own `static`: a function's `static` would be one
+/// stack shared by every caller. Stacks grow downward, so the top is the
+/// *end* of the array. The CPU aligns RSP down to 16 when it delivers onto an
+/// IST stack, so the array's alignment doesn't matter.
+///
+/// Each vector gets its own stack because an IST entry resets RSP to the top
+/// on *every* delivery: two vectors sharing one would overwrite each other's
+/// frames if one arrived while the other's handler ran (e.g. an NMI during a
+/// `#DF` report). The same vector can't nest on its own stack: the CPU blocks
+/// further NMIs until the handler's `iretq`, a second `#MC` while one is
+/// being handled shuts the CPU down, and `#DF` never returns.
+macro_rules! new_ist_stack {
+    () => {{
+        static mut STACK: [u8; IST_STACK_SIZE] = [0; IST_STACK_SIZE];
+        // `&raw const`, never a reference: the CPU writes this memory behind
+        // the compiler's back (the project's one `static mut` pattern).
+        VirtAddr::from_ptr(&raw const STACK) + IST_STACK_SIZE as u64
+    }};
+}
+
 /// `UnsafeCell` rather than a `static mut` (project convention) or a `Mutex`:
 /// the CPU reads the TSS straight from memory on a ring 3 -> 0 transition and
 /// knows nothing of our lock, and the cell tells the compiler those bytes can
@@ -22,23 +58,25 @@ struct Tss(UnsafeCell<TaskStateSegment>);
 // access goes through the raw pointer from `UnsafeCell::get`.
 unsafe impl Sync for Tss {}
 
-// Task State Segment: on x86_64 its only real job here is to hold the
-// Interrupt Stack Table, an alternate stack the CPU switches to for chosen
-// exceptions (see DOUBLE_FAULT_IST_INDEX) regardless of the current stack's state.
+// Task State Segment: on x86_64 its jobs here are RSP0 (the stack for a
+// Ring 3 -> 0 entry, see `set_rsp0`) and the Interrupt Stack Table, alternate
+// stacks the CPU switches to for chosen vectors regardless of the current
+// stack's state (`#DF`, NMI, `#MC`; see the `*_IST_INDEX` constants).
 lazy_static! {
     static ref TSS: Tss = {
         let mut tss = TaskStateSegment::new();
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
-            const STACK_SIZE: usize = 4096 * 5;
-            static mut STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
-
-            // Stacks grow downward, so the top of the guard stack is the *end* of the array.
-            let stack_start = VirtAddr::from_ptr(&raw const STACK);
-            let stack_end = stack_start + STACK_SIZE as u64;
-            stack_end
-        };
+        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = new_ist_stack!();
+        tss.interrupt_stack_table[NMI_IST_INDEX as usize] = new_ist_stack!();
+        tss.interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = new_ist_stack!();
         Tss(UnsafeCell::new(tss))
     };
+}
+
+/// The IST stack top the CPU loads for `index`, for tests that check a
+/// handler really ran on its own stack.
+pub fn ist_stack_top(index: u16) -> VirtAddr {
+    // Safety: a plain copy out through the raw pointer, as in `rsp0`.
+    unsafe { (*TSS.0.get()).interrupt_stack_table[index as usize] }
 }
 
 /// Sets the stack the CPU switches to on a ring 3 -> 0 interrupt. Callers

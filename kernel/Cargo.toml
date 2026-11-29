@@ -39,3 +39,7 @@ harness = false
 [[test]]
 name = "ring3_page_fault"
 harness = false
+
+[[test]]
+name = "kernel_invalid_opcode"
+harness = false

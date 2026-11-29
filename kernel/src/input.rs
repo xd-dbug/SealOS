@@ -5,7 +5,8 @@
 //! the screen shows, including how backspace and the prompt look.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use pc_keyboard::DecodedKey;
+use lazy_static::lazy_static;
+use pc_keyboard::{DecodedKey, HandleControl, PS2Keyboard, ScancodeSet1, layouts};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -21,6 +22,38 @@ const MAX_KEY_BYTES: usize = 4;
 /// Backspace as delivered to readers: ASCII BS, which is also what
 /// `pc_keyboard` decodes the key to. (The Delete key arrives as `0x7f`.)
 pub const BACKSPACE: u8 = 0x08;
+
+/// Ctrl-C as delivered to readers (ASCII ETX).
+pub const CTRL_C: u8 = 0x03;
+
+/// Ctrl-D as delivered to readers (ASCII EOT).
+pub const CTRL_D: u8 = 0x04;
+
+/// How the decoder treats Ctrl: `MapLettersToUnicode` turns Ctrl+A..Ctrl+Z
+/// into U+0001..U+001A, so Ctrl-C reaches a reader as `CTRL_C` and Ctrl-D as
+/// `CTRL_D` (design-review item 39: with `Ignore` they arrived as plain `c`
+/// and `d`, and nothing could interrupt the shell from the keyboard).
+///
+/// The same rule gives every other Ctrl+letter its control byte, and three of
+/// those already mean something. That is deliberate, and what a terminal
+/// does: Ctrl-H is `0x08`, the backspace byte, so it erases; Ctrl-J is `\n`
+/// and Ctrl-M is `\r` (folded to `\n` in `key_bytes`), so both are Enter;
+/// Ctrl-I is a tab. The rest reach readers as control bytes for them to use
+/// or ignore (the shell ignores them). Ctrl with a non-letter key is
+/// unchanged (`Ctrl+[` is still `[`).
+pub const CONTROL_HANDLING: HandleControl = HandleControl::MapLettersToUnicode;
+
+// Built once, lazily: the decode state (shift/ctrl held, a multi-byte
+// scancode sequence in flight) has to persist across interrupts, so it can't
+// be a local in the handler. Here rather than in the ISR's module so a test
+// can feed scancodes through the very decoder the ISR uses. Same lock rule as
+// `INPUT`: the ISR takes it, so mainline holds it only with IF=0
+// (`push_scancode` does that itself).
+lazy_static! {
+    static ref KEYBOARD: Mutex<PS2Keyboard<layouts::Us104Key, ScancodeSet1>> = Mutex::new(
+        PS2Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, CONTROL_HANDLING)
+    );
+}
 
 /// A byte FIFO in a fixed array. Plain data with no locking of its own, so
 /// the policy below can be read (and tested) on its own.
@@ -93,11 +126,13 @@ fn push_all(bytes: &[u8]) -> bool {
 }
 
 /// The bytes a terminal program expects for `key`, if it has any:
-/// Enter -> `\n`, Backspace -> `BACKSPACE`, any other Unicode key -> its
-/// UTF-8 bytes. `pc_keyboard`'s US layout already decodes Enter and Backspace
-/// to those characters, so the mapping is the UTF-8 encoding itself, except
-/// that a `\r` (other layouts, or a future serial console) is folded into
-/// `\n` so readers only ever see one line terminator.
+/// Enter -> `\n`, Backspace -> `BACKSPACE`, Ctrl+letter -> its control byte
+/// (see `CONTROL_HANDLING`), any other Unicode key -> its UTF-8 bytes.
+/// `pc_keyboard`'s US layout already decodes all of these to those
+/// characters, so the mapping is the UTF-8 encoding itself (one byte for
+/// everything below U+0080, control bytes included), except that a `\r`
+/// (Ctrl-M, other layouts, or a future serial console) is folded into `\n`
+/// so readers only ever see one line terminator.
 ///
 /// Keys with no byte equivalent (arrows, F-keys, bare modifiers) are `None`.
 /// They'd need escape sequences, which nothing reads yet.
@@ -118,6 +153,24 @@ pub fn push_key(key: DecodedKey) -> bool {
         Some(bytes) => push_all(bytes),
         None => false,
     }
+}
+
+/// Feeds one PS/2 scancode (set 1) to the decoder and queues the key, if this
+/// byte completed one. The keyboard ISR's whole job after reading port 0x60;
+/// also callable from a test, which then exercises the real decoder and its
+/// Ctrl handling without a PS/2 device. Allocation-free and never blocks.
+/// Returns whether a key was queued.
+pub fn push_scancode(scancode: u8) -> bool {
+    // Decoding under the decoder's own lock, pushing after it is released:
+    // `push_key` takes `INPUT`, and the two needn't nest.
+    let key = without_interrupts(|| {
+        let mut keyboard = KEYBOARD.lock();
+        match keyboard.add_byte(scancode) {
+            Ok(Some(event)) => keyboard.process_keyevent(event),
+            _ => None,
+        }
+    });
+    key.is_some_and(push_key)
 }
 
 /// Test hook, in the spirit of `syscall::set_write_tap`: queues `bytes` as if
@@ -149,11 +202,16 @@ pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 
-/// Throws away everything buffered. For tests that need a known-empty start.
-pub fn clear() {
+/// Throws away everything buffered and returns how many bytes that was. For
+/// tests that need a known-empty start, and for `supervisor`, which drops
+/// keys typed for one shell before starting the next. Not counted in
+/// `dropped`, which is only for keys lost to a full buffer.
+pub fn clear() -> usize {
     without_interrupts(|| {
         let mut ring = INPUT.lock();
+        let discarded = ring.len;
         ring.head = 0;
         ring.len = 0;
-    });
+        discarded
+    })
 }

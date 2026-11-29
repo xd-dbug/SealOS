@@ -1,32 +1,68 @@
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{
+    ExceptionVector, InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
+    SelectorErrorCode,
+};
 use x86_64::registers::control::Cr2;
+use x86_64::PrivilegeLevel;
 use crate::println;
 use crate::gdt;
 use pic8259::ChainedPics;
 use spin::Mutex;
-use pc_keyboard::{layouts, HandleControl, PS2Keyboard, ScancodeSet1};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use lazy_static::lazy_static;
 
 // Built once, lazily, on first access; `static` requires a `const` initializer
 // but table construction (method calls) isn't const, hence lazy_static.
+//
+// Every CPU exception vector the `x86_64` crate lets us set has a handler
+// (design-review item 34). Without one, an exception through the missing gate
+// becomes `#NP`, then `#DF`, so a Ring 3 `ud2` used to panic the kernel. The
+// policy for each vector is in the table above `user_fault_handler!`.
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
+        idt.divide_error.set_handler_fn(divide_error_handler);
+        idt.debug.set_handler_fn(debug_handler);
         idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
+        idt.overflow.set_handler_fn(overflow_handler);
+        idt.bound_range_exceeded.set_handler_fn(bound_range_handler);
+        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+        idt.device_not_available.set_handler_fn(device_not_available_handler);
+        idt.invalid_tss.set_handler_fn(invalid_tss_handler);
+        idt.segment_not_present.set_handler_fn(segment_not_present_handler);
+        idt.stack_segment_fault.set_handler_fn(stack_segment_fault_handler);
         idt.general_protection_fault.set_handler_fn(general_protection_fault_handler);
+        idt.page_fault.set_handler_fn(page_fault_handler);
+        idt.x87_floating_point.set_handler_fn(x87_floating_point_handler);
+        idt.alignment_check.set_handler_fn(alignment_check_handler);
+        idt.simd_floating_point.set_handler_fn(simd_floating_point_handler);
+        idt.virtualization.set_handler_fn(virtualization_handler);
+        idt.cp_protection_exception.set_handler_fn(control_protection_handler);
+        idt.hv_injection_exception.set_handler_fn(hv_injection_handler);
+        idt.vmm_communication_exception.set_handler_fn(vmm_communication_handler);
+        idt.security_exception.set_handler_fn(security_exception_handler);
+        // Safety (all three): each index names a TSS slot `gdt.rs` fills with
+        // its own stack, used by no other vector.
         unsafe {
-            // Double faults run on their own dedicated stack (set up in gdt.rs) so a
-            // kernel stack overflow, which is itself a double fault, doesn't triple fault.
+            // Double faults run on their own dedicated stack so a kernel
+            // stack overflow, which is itself a double fault, doesn't triple
+            // fault.
             idt.double_fault.set_handler_fn(double_fault_handler)
                 .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
+            // NMI and `#MC` ignore IF, so they can land while RSP is the
+            // user's (see `gdt::NMI_IST_INDEX`).
+            idt.non_maskable_interrupt.set_handler_fn(nmi_handler)
+                .set_stack_index(gdt::NMI_IST_INDEX);
+            idt.machine_check.set_handler_fn(machine_check_handler)
+                .set_stack_index(gdt::MACHINE_CHECK_IST_INDEX);
         }
         idt[InterruptIndex::Timer.as_u8()]
             .set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_u8()]
             .set_handler_fn(keyboard_interrupt_handler);
+        idt[InterruptIndex::SpuriousMaster.as_u8()]
+            .set_handler_fn(spurious_interrupt_handler);
 
         idt
     };
@@ -120,12 +156,189 @@ pub fn init_idt() {
     IDT.load();
 }
 
-/// Handles `int3`/breakpoint exceptions by logging and returning (execution resumes).
+// Exception policy, by vector. "Contain" means: from CPL 3 the task is
+// retired (`kill_user_task`, counted in `user_faults()`) and the kernel
+// carries on; from CPL 0 the kernel panics, because the kernel's own code
+// faulting is a bug and returning would re-run the faulting instruction.
+//
+// | vec | name | error code | policy |
+// |-----|------|------------|--------|
+// | 0  | `#DE` divide error         | -        | contain |
+// | 1  | `#DB` debug                | -        | contain: a user `popf` with TF set single-steps into this; the task is killed, so it can't trap again on every instruction (nothing in the kernel sets TF or DR7, so a CPL 0 `#DB` is a bug too) |
+// | 2  | NMI                        | -        | counted and ignored, on its own IST stack; no locks (it ignores IF, so it can interrupt any lock holder) |
+// | 3  | `#BP` breakpoint           | -        | CPL 0: report and resume (`int3` is a kernel debugging aid). CPL 3 can't reach it (the gate is DPL 0, so a user `int3` is a `#GP`); if it ever could, contain |
+// | 4  | `#OF` overflow             | -        | contain (`into` is `#UD` in 64-bit mode, so only `int 4` from CPL 0 gets here) |
+// | 5  | `#BR` bound range          | -        | contain (`bound` is `#UD` in 64-bit mode, same as `#OF`) |
+// | 6  | `#UD` invalid opcode       | -        | contain |
+// | 7  | `#NM` device not available | -        | contain (an x87/SSE instruction with CR0.TS or CR0.EM set) |
+// | 8  | `#DF` double fault         | 0        | panic, on its own IST stack: the CPU failed to deliver an earlier exception, which is the kernel's problem whatever CS says |
+// | 9  | coprocessor overrun        | -        | not settable in `x86_64` (no CPU since the 386 raises it); stays missing |
+// | 10 | `#TS` invalid TSS          | selector | contain |
+// | 11 | `#NP` segment not present  | selector | contain |
+// | 12 | `#SS` stack-segment fault  | selector | contain |
+// | 13 | `#GP` general protection   | selector | contain (`general_protection_fault_handler`) |
+// | 14 | `#PF` page fault           | own format | contain, except that CPL 0 halts rather than panics (design-review item 26) |
+// | 15 | reserved                   | -        | stays missing |
+// | 16 | `#MF` x87 FP error         | -        | contain |
+// | 17 | `#AC` alignment check      | 0        | contain (needs CR0.AM and RFLAGS.AC, CPL 3 only) |
+// | 18 | `#MC` machine check        | -        | panic, on its own IST stack (an abort: the hardware itself failed) |
+// | 19 | `#XM` SIMD FP              | -        | contain |
+// | 20 | `#VE` virtualization       | -        | contain |
+// | 21 | `#CP` control protection   | own format | contain (CET is off, so unreachable today) |
+// | 22-27 | reserved                | -        | stay missing |
+// | 28 | `#HV` hypervisor injection | -        | contain (SEV-SNP only) |
+// | 29 | `#VC` VMM communication    | own format | contain (SEV-ES only) |
+// | 30 | `#SX` security             | own format | contain |
+// | 31 | reserved                   | -        | stays missing |
+//
+// A missing vector can only be raised by hardware that doesn't exist or by
+// `int n`, and `int n` from CPL 3 into any gate here (all DPL 0) is a `#GP`.
+//
+// Selector-format error codes (`#TS`, `#NP`, `#SS`, `#GP`) carry an EXT bit:
+// set, the fault happened while the CPU was delivering an external event (a
+// hardware interrupt, or an earlier exception), not executing the
+// interrupted instruction. Such a fault is never the user program's, even
+// when CS says CPL 3 (e.g. a bad IDT gate hit by the timer while Ring 3
+// ran), so it panics instead of killing an innocent task.
+
+/// Defines the handler for an exception that the running code raised itself
+/// ("contain" in the table above): from CPL 3 it retires the task, from
+/// CPL 0 it panics. The forms differ only in the frame: vectors whose frame
+/// has an error code need the two-argument signature (`error_code`, or
+/// `selector_error_code` for the format with an EXT bit). A handler with the
+/// wrong signature reads the error code as RIP and every later field one slot
+/// off, and its `iretq` pops the wrong frame.
+///
+/// The panic messages are `concat!`ed literals so tests can tell the cases
+/// apart through `PanicInfo::message().as_str()`, as for `#GP`.
+macro_rules! user_fault_handler {
+    (@panic $name:literal, $why:expr) => {
+        match $why {
+            Uncontained::KernelMode => panic!(concat!("EXCEPTION: ", $name, " in kernel mode")),
+            Uncontained::ExternalEvent => {
+                panic!(concat!("EXCEPTION: ", $name, " while delivering an external event"))
+            }
+            Uncontained::NoUserTask => {
+                panic!(concat!("EXCEPTION: ", $name, " in user mode with no user task to kill"))
+            }
+        }
+    };
+    ($(#[$attr:meta])* $handler:ident, $vector:ident, $name:literal) => {
+        $(#[$attr])*
+        extern "x86-interrupt" fn $handler(stack_frame: InterruptStackFrame) {
+            let _isr = IsrGuard::enter();
+            let why = contain(ExceptionVector::$vector, $name, &stack_frame, ErrorCode::None);
+            user_fault_handler!(@panic $name, why);
+        }
+    };
+    ($(#[$attr:meta])* $handler:ident, $vector:ident, $name:literal, error_code) => {
+        $(#[$attr])*
+        extern "x86-interrupt" fn $handler(stack_frame: InterruptStackFrame, error_code: u64) {
+            let _isr = IsrGuard::enter();
+            let why = contain(ExceptionVector::$vector, $name, &stack_frame, ErrorCode::Raw(error_code));
+            user_fault_handler!(@panic $name, why);
+        }
+    };
+    ($(#[$attr:meta])* $handler:ident, $vector:ident, $name:literal, selector_error_code) => {
+        $(#[$attr])*
+        extern "x86-interrupt" fn $handler(stack_frame: InterruptStackFrame, error_code: u64) {
+            let _isr = IsrGuard::enter();
+            let why = contain(ExceptionVector::$vector, $name, &stack_frame, ErrorCode::Selector(error_code));
+            user_fault_handler!(@panic $name, why);
+        }
+    };
+}
+
+user_fault_handler!(divide_error_handler, Division, "DIVIDE ERROR");
+user_fault_handler!(debug_handler, Debug, "DEBUG");
+user_fault_handler!(overflow_handler, Overflow, "OVERFLOW");
+user_fault_handler!(bound_range_handler, BoundRange, "BOUND RANGE EXCEEDED");
+user_fault_handler!(invalid_opcode_handler, InvalidOpcode, "INVALID OPCODE");
+user_fault_handler!(device_not_available_handler, DeviceNotAvailable, "DEVICE NOT AVAILABLE");
+user_fault_handler!(invalid_tss_handler, InvalidTss, "INVALID TSS", selector_error_code);
+user_fault_handler!(segment_not_present_handler, SegmentNotPresent, "SEGMENT NOT PRESENT", selector_error_code);
+user_fault_handler!(stack_segment_fault_handler, Stack, "STACK SEGMENT FAULT", selector_error_code);
+user_fault_handler!(x87_floating_point_handler, X87FloatingPoint, "X87 FLOATING POINT");
+user_fault_handler!(alignment_check_handler, AlignmentCheck, "ALIGNMENT CHECK", error_code);
+user_fault_handler!(simd_floating_point_handler, SimdFloatingPoint, "SIMD FLOATING POINT");
+user_fault_handler!(virtualization_handler, Virtualization, "VIRTUALIZATION");
+user_fault_handler!(control_protection_handler, ControlProtection, "CONTROL PROTECTION", error_code);
+user_fault_handler!(hv_injection_handler, HypervisorInjection, "HYPERVISOR INJECTION");
+user_fault_handler!(vmm_communication_handler, VmmCommunication, "VMM COMMUNICATION", error_code);
+user_fault_handler!(security_exception_handler, Security, "SECURITY", error_code);
+
+/// What the CPU pushed besides the frame, for the report and the EXT check.
+#[derive(Clone, Copy)]
+enum ErrorCode {
+    None,
+    /// `#TS`/`#NP`/`#SS`/`#GP`: a selector index, table bits and EXT.
+    Selector(u64),
+    /// Any other format, printed as is.
+    Raw(u64),
+}
+
+/// Why `contain` couldn't retire a task, so its caller must panic.
+enum Uncontained {
+    KernelMode,
+    /// EXT was set: the CPU faulted while delivering something else.
+    ExternalEvent,
+    /// CS says CPL 3 but the current task is the boot task, which never
+    /// enters Ring 3, so the scheduler's idea of the current task is wrong.
+    NoUserTask,
+}
+
+/// The shared body of every containing handler: reports the exception, then
+/// retires the task if the fault is a user program's own. Returns, with the
+/// reason, only when it isn't, and the caller panics.
+///
+/// The CPL of the faulting code is the RPL of the saved CS: the CPU pushes
+/// the interrupted CS, and CS's RPL always equals the CPL it ran at.
+fn contain(
+    vector: ExceptionVector,
+    name: &str,
+    stack_frame: &InterruptStackFrame,
+    error_code: ErrorCode,
+) -> Uncontained {
+    println!("EXCEPTION: {}", name);
+    let mut external = false;
+    match error_code {
+        ErrorCode::None => {}
+        // Zero for most causes (a non-canonical address, a privileged
+        // instruction). Non-zero means a segment selector was at fault, and
+        // the code *is* that selector's index/table, the clue design-review
+        // item 9's stale-SS bug needed.
+        ErrorCode::Selector(0) => println!("Error Code: 0 (not selector-related)"),
+        ErrorCode::Selector(code) => {
+            let selector = SelectorErrorCode::new_truncate(code);
+            external = selector.external();
+            println!("Error Code: {:#x} {:?}", code, selector);
+        }
+        ErrorCode::Raw(code) => println!("Error Code: {:#x}", code),
+    }
+    println!("{:#?}", stack_frame);
+    if stack_frame.code_segment.rpl() != PrivilegeLevel::Ring3 {
+        return Uncontained::KernelMode;
+    }
+    if external {
+        return Uncontained::ExternalEvent;
+    }
+    kill_user_task(vector, name, stack_frame);
+    // Only reached if there was no user task to kill.
+    Uncontained::NoUserTask
+}
+
+/// Handles `int3`/breakpoint exceptions by logging and returning (execution
+/// resumes). Ring 3 can't get here (see the table), but if a DPL 3 gate ever
+/// let it, resuming a user program into a debugger that doesn't exist would
+/// be meaningless, so it would be contained like any other fault.
 extern "x86-interrupt" fn breakpoint_handler(
     stack_frame: InterruptStackFrame)
 {
     let _isr = IsrGuard::enter();
     println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
+    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        kill_user_task(ExceptionVector::Breakpoint, "BREAKPOINT", &stack_frame);
+    }
 }
 
 /// Double faults are unrecoverable here, so this just reports and panics
@@ -136,6 +349,40 @@ extern "x86-interrupt" fn double_fault_handler(
     let _isr = IsrGuard::enter();
     panic!("EXCEPTION: DOUBLE FAULT\n{:#?}", stack_frame);
 }
+
+// Relaxed: a statistic, like `TICKS`.
+static NMIS: AtomicU64 = AtomicU64::new(0);
+
+/// NMIs taken since boot. Nothing here asks for one (no watchdog, no
+/// performance counters), so on QEMU a non-zero count means someone used the
+/// monitor's `nmi` command; on real hardware it could be a memory or bus
+/// error report this kernel can't decode.
+pub fn nmi_count() -> u64 {
+    NMIS.load(Ordering::Relaxed)
+}
+
+/// Counts the NMI and returns. It must not print or panic: IF=0 doesn't mask
+/// an NMI, so it can arrive while mainline holds `WRITER` or `SERIAL1` with
+/// interrupts off, and taking either lock here would deadlock against the
+/// code it interrupted. Atomics are all it may touch (`IsrGuard` included).
+/// Runs on its own IST stack (`gdt::NMI_IST_INDEX`).
+extern "x86-interrupt" fn nmi_handler(_stack_frame: InterruptStackFrame) {
+    let _isr = IsrGuard::enter();
+    NMIS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A machine check is the hardware reporting that it failed (an
+/// uncorrectable memory or cache error), which nothing here can recover from.
+/// It runs on its own IST stack for the same reason as NMI. Unlike NMI it
+/// panics anyway: the panic path takes `WRITER`, so one landing while that
+/// lock is held hangs instead of printing, which for an abort costs nothing.
+/// (CR4.MCE is the firmware's choice; with it clear, a machine check shuts
+/// the CPU down instead of arriving here.)
+extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
+    let _isr = IsrGuard::enter();
+    panic!("EXCEPTION: MACHINE CHECK\n{:#?}", stack_frame);
+}
+
 /// A page fault from Ring 3 ends the offending task (`kill_user_task`) and the
 /// kernel carries on. One from Ring 0 is a kernel bug and unrecoverable (no
 /// demand paging/heap growth yet), so it reports the faulting address/cause
@@ -146,15 +393,13 @@ extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
-    use x86_64::PrivilegeLevel;
-
     let _isr = IsrGuard::enter();
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed Address: {:?}", Cr2::read());
     println!("Error Code: {:?}", error_code);
     println!("{:#?}", stack_frame);
     if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
-        kill_user_task("PAGE FAULT", &stack_frame);
+        kill_user_task(ExceptionVector::Page, "PAGE FAULT", &stack_frame);
     }
     loop {
         x86_64::instructions::hlt();
@@ -163,16 +408,36 @@ extern "x86-interrupt" fn page_fault_handler(
 
 static USER_FAULTS: AtomicU64 = AtomicU64::new(0);
 
+/// `LAST_USER_FAULT` before any exception has killed a task, or after a kill
+/// that wasn't an exception. Not a vector number (those stop at 31).
+const NO_VECTOR: u64 = u64::MAX;
+
+/// Vector of the exception behind the most recent kill. Relaxed, like
+/// `USER_FAULTS`, which it is always written next to.
+static LAST_USER_FAULT: AtomicU64 = AtomicU64::new(NO_VECTOR);
+
 /// Number of user tasks killed by a Ring 3 fault since boot. Lets tests
 /// observe a kill without relying on a panic. Relaxed, like `TICKS`.
 pub fn user_faults() -> u64 {
     USER_FAULTS.load(Ordering::Relaxed)
 }
 
+/// The exception that caused the most recent kill: `None` before the first
+/// kill, or if that kill wasn't an exception (`syscall_handler`'s bad-return
+/// kill). Lets a test tell *which* handler ran: without it, a `#DE` handler
+/// that was missing would surface as `#NP` and still count as a kill.
+pub fn last_user_fault() -> Option<ExceptionVector> {
+    match LAST_USER_FAULT.load(Ordering::Relaxed) {
+        NO_VECTOR => None,
+        vector => ExceptionVector::try_from(vector as u8).ok(),
+    }
+}
+
 /// Counts a user task the kernel is about to end for misbehaving outside an
 /// exception handler (`syscall::syscall_handler`'s unsafe-return kill), so
-/// `user_faults` covers every kill, not just `#GP`/`#PF`.
+/// `user_faults` covers every kill, not just exceptions.
 pub(crate) fn count_user_fault() {
+    LAST_USER_FAULT.store(NO_VECTOR, Ordering::Relaxed);
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -184,11 +449,12 @@ pub(crate) fn count_user_fault() {
 /// the kernel must survive it. The handler's `IsrGuard` and the fault frame
 /// stay on the dead stack, which is simply abandoned and later freed by
 /// `reap`; see `scheduler::exit_from_isr` for the `ISR_DEPTH` hand-off.
-fn kill_user_task(kind: &str, stack_frame: &InterruptStackFrame) {
+fn kill_user_task(vector: ExceptionVector, kind: &str, stack_frame: &InterruptStackFrame) {
     if crate::scheduler::current_stack_top().is_none() {
         return;
     }
-    count_user_fault();
+    LAST_USER_FAULT.store(vector as u64, Ordering::Relaxed);
+    USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     println!(
         "Killing user task {:?}: {} at rip {:?}",
         crate::scheduler::current_id(),
@@ -200,50 +466,24 @@ fn kill_user_task(kind: &str, stack_frame: &InterruptStackFrame) {
     unsafe { crate::scheduler::exit_from_isr() }
 }
 
-/// Without this, a `#GP` has nowhere to go and escalates straight to a double
-/// fault, hiding the real cause (design-review item 9: the stale-SS bug in
-/// `gdt::init` needed QEMU `-d int` tracing to find for exactly that reason).
-///
-/// A `#GP` from Ring 3 ends the offending task (`kill_user_task`). One from
-/// Ring 0 reports, then panics rather than returning: `#GP` is a fault, so
-/// `iretq` would re-run the faulting instruction and fault again forever.
-/// Panicking (like `double_fault_handler`) also lets a test observe the real
-/// handler through its panic handler.
-///
-/// The CPL of the faulting code is the RPL of the saved CS: the CPU pushes the
-/// interrupted CS, and CS's RPL always equals the CPL it was running at.
-/// Distinguishing the two is the point of Ring 3: a user-mode `#GP` is the
-/// kernel trapping a privilege violation, a kernel-mode one is a bug.
-extern "x86-interrupt" fn general_protection_fault_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    use x86_64::PrivilegeLevel;
-    use x86_64::structures::idt::SelectorErrorCode;
-
-    let _isr = IsrGuard::enter();
-    let user_mode = stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3;
-    println!("EXCEPTION: GENERAL PROTECTION FAULT");
-    // Zero for most causes (non-canonical address, privileged instruction).
-    // Non-zero means a segment selector was at fault, and the code *is* that
-    // selector's index/table, which is the clue item 9's bug needed.
-    if error_code == 0 {
-        println!("Error Code: 0 (not selector-related)");
-    } else {
-        println!("Error Code: {:#x} {:?}", error_code, SelectorErrorCode::new_truncate(error_code));
-    }
-    println!("{:#?}", stack_frame);
-    // Unformatted literals so tests can tell the cases apart through
-    // `PanicInfo::message().as_str()` (`tests/general_protection.rs`).
-    if user_mode {
-        kill_user_task("GENERAL PROTECTION FAULT", &stack_frame);
-        // Only reached for the boot task, which never enters Ring 3, so this
-        // means the scheduler's idea of the current task is wrong.
-        panic!("EXCEPTION: GENERAL PROTECTION FAULT in user mode with no user task to kill");
-    } else {
-        panic!("EXCEPTION: GENERAL PROTECTION FAULT in kernel mode");
-    }
-}
+user_fault_handler!(
+    /// Without this, a `#GP` has nowhere to go and escalates straight to a
+    /// double fault, hiding the real cause (design-review item 9: the
+    /// stale-SS bug in `gdt::init` needed QEMU `-d int` tracing to find for
+    /// exactly that reason).
+    ///
+    /// A `#GP` from Ring 3 ends the offending task. One from Ring 0 reports,
+    /// then panics rather than returning: `#GP` is a fault, so `iretq` would
+    /// re-run the faulting instruction and fault again forever. Panicking
+    /// (like `double_fault_handler`) also lets `tests/general_protection.rs`
+    /// observe the real handler through its panic handler. Distinguishing the
+    /// two is the point of Ring 3: a user-mode `#GP` is the kernel trapping a
+    /// privilege violation, a kernel-mode one is a bug.
+    general_protection_fault_handler,
+    GeneralProtection,
+    "GENERAL PROTECTION FAULT",
+    selector_error_code
+);
 
 #[test_case]
 fn test_breakpoint_exception() {
@@ -258,6 +498,10 @@ fn test_breakpoint_exception() {
 pub enum InterruptIndex {
     Timer = PIC_1_OFFSET,
     Keyboard = InterruptIndex::Timer as u8 + 1,
+    /// IRQ7, the master PIC's lowest-priority line, which is also where it
+    /// reports a *spurious* interrupt (a request that went away before the
+    /// CPU acknowledged it). See `spurious_interrupt_handler`.
+    SpuriousMaster = PIC_1_OFFSET + 7,
 }
 
 impl InterruptIndex {
@@ -375,24 +619,13 @@ extern "x86-interrupt" fn timer_interrupt_handler(
     }
 }
 
-// Built once, lazily: the keyboard's decode state (shift/ctrl modifiers,
-// multi-byte scancode sequences in flight) has to persist across interrupts,
-// so it can't just be a local in the handler.
-lazy_static! {
-    static ref KEYBOARD: Mutex<PS2Keyboard<layouts::Us104Key, ScancodeSet1>> = Mutex::new(
-        PS2Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore)
-    );
-}
-
-/// Reads the scancode the PS/2 controller left on port 0x60 and feeds it
-/// through `pc_keyboard`'s stateful decoder, which may need several scancode
-/// bytes (extended/multi-byte sequences) before it yields a `DecodedKey`.
-///
-/// A decoded key goes into `input`'s fixed buffer for `SYS_READ`; nothing is
-/// printed here. That keeps the handler allocation-free and off the
-/// framebuffer lock, and leaves echo to whoever reads the input. The locks it
-/// does take: `KEYBOARD` (this handler only, so never contended), `input`'s
-/// buffer and `PICS` (both held by mainline only with IF=0).
+/// Reads the scancode the PS/2 controller left on port 0x60 and hands it to
+/// `input::push_scancode`, which runs it through the stateful decoder and
+/// queues any key it completes for `SYS_READ`. Nothing is printed here. That
+/// keeps the handler allocation-free and off the framebuffer lock, and leaves
+/// echo to whoever reads the input. The locks it takes (through `input`):
+/// the decoder's and the buffer's, then `PICS`, all held by mainline only
+/// with IF=0.
 extern "x86-interrupt" fn keyboard_interrupt_handler(
     _stack_frame: InterruptStackFrame)
 {
@@ -401,21 +634,40 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(
     let _isr = IsrGuard::enter();
     let mut port = Port::new(0x60);
     let scancode: u8 = unsafe { port.read() };
-
-    let mut keyboard = KEYBOARD.lock();
-    if let Ok(Some(key_event)) = keyboard.add_byte(scancode)
-        && let Some(key) = keyboard.process_keyevent(key_event)
-    {
-        // A full buffer drops the key; never wait for room in an ISR.
-        crate::input::push_key(key);
-    }
-    drop(keyboard);
+    // A full buffer drops the key; never wait for room in an ISR.
+    crate::input::push_scancode(scancode);
 
     // Without this, the PIC's in-service bit for IRQ1 never clears, so it
     // never delivers another keyboard interrupt after this one.
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
     }
+}
+
+// Relaxed: a statistic, like `TICKS`.
+static SPURIOUS_IRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Spurious IRQ7s taken since boot.
+pub fn spurious_irqs() -> u64 {
+    SPURIOUS_IRQS.load(Ordering::Relaxed)
+}
+
+/// The 8259 answers an acknowledge with IRQ7's vector when the request that
+/// raised its INT line has gone away (line noise, a device that deasserted
+/// early), whether or not IRQ7 is masked. Before this handler that vector had
+/// no gate, so a spurious IRQ became `#NP`, then `#DF` and a kernel panic;
+/// with the containing `#NP` handler alone, it would be an `#NP` with EXT set
+/// (a panic) at best, never a user task's fault.
+///
+/// IRQ7 itself stays masked (`kernel::init`), so anything on this vector is
+/// spurious and gets **no EOI**: the PIC set no in-service bit for it, and an
+/// EOI would clear the bit of whichever real IRQ is in service instead. If a
+/// device on IRQ7 is ever unmasked, this has to read the PIC's in-service
+/// register to tell the two apart. The slave's equivalent (IRQ15) can't
+/// happen while the cascade line IRQ2 is masked.
+extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    let _isr = IsrGuard::enter();
+    SPURIOUS_IRQS.fetch_add(1, Ordering::Relaxed);
 }
 
 #[test_case]

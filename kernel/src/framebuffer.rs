@@ -45,21 +45,73 @@ impl Writer {
         }
     }
 
-    /// Blanks the whole framebuffer and resets the cursor to the top.
+    /// Blanks the whole framebuffer and resets the cursor to the top row.
+    /// Only `init` and the test hook `clear` use it now: running out of rows
+    /// scrolls instead.
     fn clear(&mut self) {
         self.buffer.fill(0);
         self.y = 0;
     }
 
-    /// Advances to the next line, scrolling by clearing the screen once
-    /// there's no room left for another line (there's no real scroll buffer).
+    /// Whole text rows that fit on the screen. Any pixel rows left below the
+    /// last one (`height % CHAR_HEIGHT`) are never drawn on and stay blank.
+    fn rows(&self) -> usize {
+        self.info.height / CHAR_HEIGHT
+    }
+
+    /// Bytes in one text row: `CHAR_HEIGHT` pixel rows of `stride` pixels.
+    fn row_bytes(&self) -> usize {
+        CHAR_HEIGHT * self.info.stride * self.info.bytes_per_pixel
+    }
+
+    /// The framebuffer bytes of text row `row`, if it is on screen.
+    fn row(&self, row: usize) -> Option<&[u8]> {
+        let start = row.checked_mul(self.row_bytes())?;
+        self.buffer.get(start..start + self.row_bytes())
+    }
+
+    /// Advances to the next line. On the last row there is no next one, so
+    /// the screen scrolls up by a line and the cursor stays on the last row.
     fn newline(&mut self) {
         self.x = 0;
-        if self.y + CHAR_HEIGHT * 2 > self.info.height {
-            self.clear();
-        } else {
+        if self.y / CHAR_HEIGHT + 1 < self.rows() {
             self.y += CHAR_HEIGHT;
+        } else {
+            self.scroll_up();
         }
+    }
+
+    /// Moves every text row up one and blanks the bottom one, so the oldest
+    /// line falls off the top (design-review item 40: it used to clear the
+    /// whole screen, taking the shell session with it).
+    ///
+    /// Cost: this copies the framebuffer within itself, and `_print` holds
+    /// interrupts off while it runs, so every scroll is one IF=0 section of
+    /// `(rows - 1) * row_bytes` bytes read and written. At QEMU's 1280x800,
+    /// 4 bytes a pixel, that is 49 rows of 80 KiB, about 3.8 MiB per line,
+    /// measured at about 0.8 ms under TCG (200 scrolls in 16 ticks; `rep
+    /// movsq` from `compiler_builtins`' `memmove`). That is under a tenth of
+    /// a 10 ms tick, so one scroll delays the timer and keys without losing
+    /// them (the PIC keeps one pending request per line), but a single write
+    /// that scrolls a dozen lines spans more than a tick and loses one. The alternatives were worse
+    /// trades here: a pixel back buffer doesn't fit the 100 KiB heap, a
+    /// text-cell grid redrawn on every scroll writes as many bytes *and*
+    /// re-rasterizes every glyph, and scrolling several lines at once only
+    /// spreads the same cost while moving text the user is still reading.
+    ///
+    /// On real hardware, reading the framebuffer can be far slower than
+    /// writing it: it is usually mapped write-combining, so every read is an
+    /// uncached bus round trip, while writes are batched. There a cell grid
+    /// (writes only) would likely win, and should replace this if the kernel
+    /// ever runs on a real GPU's framebuffer.
+    fn scroll_up(&mut self) {
+        let row_bytes = self.row_bytes();
+        // Clamped so a framebuffer shorter than one glyph can't index past
+        // the buffer (it then has one, clipped, row that is simply blanked).
+        let used = (self.rows().max(1) * row_bytes).min(self.buffer.len());
+        let last_row = used.saturating_sub(row_bytes);
+        self.buffer.copy_within(row_bytes.min(used)..used, 0);
+        self.buffer[last_row..used].fill(0);
     }
 
     /// Moves the cursor back one glyph without drawing, like a terminal's
@@ -148,6 +200,21 @@ pub fn _print(args: fmt::Arguments) {
     }
 }
 
+/// Blanks the screen and puts the cursor back at the top left. Nothing in
+/// the kernel clears the console any more (it scrolls); this is for tests
+/// that need a known starting point, like `input::clear`.
+pub fn clear() {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    if let Some(writer) = WRITER.get() {
+        without_interrupts(|| {
+            let mut writer = writer.lock();
+            writer.clear();
+            writer.x = 0;
+        });
+    }
+}
+
 /// Where the next glyph will be drawn, as `(column, row)` in character cells;
 /// `None` before `init`. Exists so tests can check cursor movement (text,
 /// newline, backspace) without comparing pixels.
@@ -162,6 +229,41 @@ pub fn columns() -> Option<usize> {
     use x86_64::instructions::interrupts::without_interrupts;
 
     WRITER.get().map(|writer| without_interrupts(|| writer.lock().info.width / CHAR_WIDTH))
+}
+
+/// Text rows on the screen, for the same tests; `None` before `init`.
+pub fn rows() -> Option<usize> {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    WRITER.get().map(|writer| without_interrupts(|| writer.lock().rows()))
+}
+
+/// A hash of text row `row`'s pixels (FNV-1a over its bytes), or `None`
+/// before `init` or past the last row. Lets the scrolling test check that a
+/// row's content moved up intact by comparing fingerprints, without copying
+/// 80 KiB rows anywhere.
+pub fn row_fingerprint(row: usize) -> Option<u64> {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    WRITER.get().and_then(|writer| {
+        without_interrupts(|| {
+            writer.lock().row(row).map(|bytes| {
+                bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, &byte| {
+                    (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+                })
+            })
+        })
+    })
+}
+
+/// Whether text row `row` is entirely background, or `None` as for
+/// `row_fingerprint`.
+pub fn row_is_blank(row: usize) -> Option<bool> {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    WRITER.get().and_then(|writer| {
+        without_interrupts(|| writer.lock().row(row).map(|bytes| bytes.iter().all(|&b| b == 0)))
+    })
 }
 
 /// Prints to the framebuffer console; a no-op until `framebuffer::init` runs.

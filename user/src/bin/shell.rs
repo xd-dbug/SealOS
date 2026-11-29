@@ -1,10 +1,12 @@
-//! The seal_os shell (W6): prompt, read a line, run a built-in, repeat.
+//! The seal_os shell (W6, hardened in W7): prompt, read a line, run a
+//! built-in, repeat.
 //!
 //! Everything it knows about the world comes through syscalls: keys arrive
 //! from `read`, and all output (including the echo of what is typed, which
 //! the kernel no longer does) goes out through `write`. The editing and
-//! parsing rules live in `seal_user::line`, which is tested on the host; this
-//! file is the part that needs a kernel underneath.
+//! parsing rules live in `seal_user::line`, the meaning of a command in
+//! `seal_user::commands`, both tested on the host; this file is the part
+//! that needs a kernel underneath.
 //!
 //! No `run <program>` yet: there is one shared user image, so loading another
 //! program would unmap this one while it runs (design-review items 24, 25,
@@ -13,7 +15,8 @@
 #![no_std]
 #![no_main]
 
-use seal_user::line::{Action, Command, LineEditor, Parsed, parse};
+use seal_user::commands::{BUILTINS, Builtin, ExitArgError, exit_code, find_builtin};
+use seal_user::line::{Action, Command, LINE_CAPACITY, LineEditor, Parsed, parse};
 use seal_user::{print, println, read, uptime_ms, write};
 
 seal_user::entry!(main);
@@ -27,26 +30,10 @@ const RUB_OUT: &[u8] = b"\x08 \x08";
 /// Exit code if the console itself stops working (a `read` error).
 const EXIT_NO_INPUT: u64 = 2;
 
-struct Builtin {
-    name: &'static str,
-    usage: &'static str,
-    about: &'static str,
-    run: fn(&Command),
-}
-
-/// One table drives both dispatch and `help`, so a command can't exist
-/// without being listed.
-const BUILTINS: &[Builtin] = &[
-    Builtin { name: "help", usage: "help", about: "list the built-in commands", run: help },
-    Builtin { name: "echo", usage: "echo [args]", about: "print the arguments", run: echo },
-    Builtin { name: "uptime", usage: "uptime", about: "time since boot", run: uptime },
-    Builtin { name: "exit", usage: "exit [code]", about: "leave the shell (default code 0)", run: exit },
-];
-
-fn help(_: &Command) {
+fn help() {
     println!("built-in commands:");
-    for builtin in BUILTINS {
-        println!("  {:<12} {}", builtin.usage, builtin.about);
+    for info in BUILTINS {
+        println!("  {:<12} {}", info.usage, info.about);
     }
 }
 
@@ -63,38 +50,34 @@ fn echo(command: &Command) {
 }
 
 /// The one built-in that asks the kernel something (`SYS_UPTIME`).
-fn uptime(_: &Command) {
+fn uptime() {
     let ms = uptime_ms();
     println!("up {}.{:02} s", ms / 1000, ms % 1000 / 10);
 }
 
-/// `exit` with no argument exits 0. A code that isn't a decimal number is
-/// reported and the shell stays: exiting with a made-up code would hide the
-/// typo.
+/// `exit [code]`. A refused argument is reported and the shell stays
+/// (`commands::exit_code` has the rules).
 fn exit(command: &Command) {
-    let code = match command.args() {
-        [] => 0,
-        [code] => match code.parse::<u64>() {
-            Ok(code) => code,
-            Err(_) => {
-                println!("exit: not a number: {}", code);
-                return;
-            }
-        },
-        _ => {
-            println!("exit: too many arguments");
-            return;
+    match exit_code(command.args()) {
+        Ok(code) => seal_user::exit(code),
+        Err(ExitArgError::TooManyArgs) => println!("exit: too many arguments"),
+        Err(ExitArgError::NotANumber) => println!("exit: not a number: {}", command.args()[0]),
+        Err(ExitArgError::Signed) => println!("exit: no sign allowed: {}", command.args()[0]),
+        Err(ExitArgError::TooLarge) => {
+            println!("exit: too large: {} (max {})", command.args()[0], u64::MAX)
         }
-    };
-    seal_user::exit(code)
+    }
 }
 
 fn run(line: &str) {
     match parse(line) {
         Parsed::Empty => {}
         Parsed::TooManyArgs => println!("too many arguments"),
-        Parsed::Command(command) => match BUILTINS.iter().find(|b| b.name == command.name) {
-            Some(builtin) => (builtin.run)(&command),
+        Parsed::Command(command) => match find_builtin(command.name) {
+            Some(Builtin::Help) => help(),
+            Some(Builtin::Echo) => echo(&command),
+            Some(Builtin::Uptime) => uptime(),
+            Some(Builtin::Exit) => exit(&command),
             None => println!("{}: command not found", command.name),
         },
     }
@@ -124,6 +107,25 @@ fn main() -> u64 {
                     run(editor.line());
                     editor.clear();
                     print!("{}", PROMPT);
+                }
+                // The visible part of the line stays on screen above the
+                // error, so the user can see what didn't fit.
+                Action::TooLong => {
+                    println!();
+                    println!("line too long (max {})", LINE_CAPACITY);
+                    print!("{}", PROMPT);
+                }
+                // Shown the way a Unix terminal echoes it, after whatever
+                // was typed; nothing runs.
+                Action::Cancel => {
+                    println!("^C");
+                    print!("{}", PROMPT);
+                }
+                // Ctrl-D at an empty prompt reads as typing `exit`, the way
+                // bash shows it; ends with code 0.
+                Action::EndOfInput => {
+                    println!("exit");
+                    return 0;
                 }
                 Action::Ignore => {}
             }

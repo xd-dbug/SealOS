@@ -19,6 +19,12 @@ pub static SHELL: &[u8] = include_bytes!(env!("USER_SHELL_ELF"));
 /// What the shell prints when it is ready for a line (`PROMPT` there).
 pub const SHELL_PROMPT: &str = "seal> ";
 
+/// Exit code of a user program that panicked: the user runtime's panic
+/// handler exits with it (`seal_user::PANIC_EXIT_CODE`, copied by hand like
+/// the other values in design-review item 37). `supervisor` counts it as a
+/// crash.
+pub const USER_PANIC_EXIT_CODE: u64 = 101;
+
 #[test_case]
 fn test_shell_is_embedded_whole() {
     assert_eq!(&SHELL[..4], b"\x7fELF");
