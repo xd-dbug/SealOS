@@ -500,15 +500,28 @@ pub enum SpawnUserError {
 /// executes on.
 pub fn spawn_user(code: &[u8]) -> Result<crate::task::TaskId, SpawnUserError> {
     map_user_program(code).map_err(SpawnUserError::Map)?;
-    crate::scheduler::spawn(user_task_entry).map_err(SpawnUserError::Spawn)
+    spawn_user_task("user")
 }
 
 /// `spawn_user` for an ELF file: validate, load, spawn at `e_entry`. The
 /// same single-image rule applies.
 pub fn spawn_user_elf(file: &[u8]) -> Result<crate::task::TaskId, SpawnUserError> {
+    spawn_user_elf_named(file, "user")
+}
+
+/// `spawn_user_elf` with the name `ps` shows. An ELF file carries no name of
+/// its own, so whoever chose the file names the task (`kernel_main`:
+/// "shell").
+pub fn spawn_user_elf_named(file: &[u8], name: &'static str) -> Result<crate::task::TaskId, SpawnUserError> {
     let elf = crate::elf::parse(file).map_err(SpawnUserError::Elf)?;
     load_elf(&elf).map_err(SpawnUserError::Map)?;
-    crate::scheduler::spawn(user_task_entry).map_err(SpawnUserError::Spawn)
+    spawn_user_task(name)
+}
+
+/// Queues `user_task_entry` as a `TaskKind::User` task: the one kind
+/// `scheduler::kill` will end.
+fn spawn_user_task(name: &'static str) -> Result<crate::task::TaskId, SpawnUserError> {
+    crate::scheduler::spawn_as(user_task_entry, crate::abi::TaskKind::User, name).map_err(SpawnUserError::Spawn)
 }
 
 /// Entry of every user task. Takes no arguments, so it reads the entry point
@@ -516,6 +529,11 @@ pub fn spawn_user_elf(file: &[u8]) -> Result<crate::task::TaskId, SpawnUserError
 /// Per-process images (and an entry point per task) come with per-process
 /// address spaces.
 extern "C" fn user_task_entry() {
+    // Killed before it ever ran: end here instead of entering Ring 3 first.
+    // Without this, a task killed in the queue would only end at its first
+    // syscall or Ring 3 tick, and a program that does neither with
+    // preemption off would never end at all.
+    crate::scheduler::exit_if_killed();
     let entry = VirtAddr::new(ENTRY.load(Ordering::Relaxed));
     // Safety: the load that stored `entry` mapped it executable, and the
     // stack, and nothing has replaced that image since (single-image rule).

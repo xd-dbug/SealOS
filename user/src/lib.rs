@@ -17,8 +17,10 @@
 
 #![no_std]
 
+pub mod abi;
 pub mod commands;
 pub mod line;
+pub mod report;
 
 use core::fmt;
 
@@ -29,6 +31,9 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_READ: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
+pub const SYS_SYSINFO: u64 = 6;
+pub const SYS_TASKS: u64 = 7;
+pub const SYS_KILL: u64 = 8;
 
 /// Exit code of a program that panicked.
 pub const PANIC_EXIT_CODE: u64 = 101;
@@ -38,6 +43,9 @@ pub const PANIC_EXIT_CODE: u64 = 101;
 pub enum SyscallError {
     NoSuchSyscall,
     BadAddress,
+    InvalidArgument,
+    NoSuchTask,
+    PermissionDenied,
     /// A code this runtime doesn't know (the kernel is newer).
     Unknown(u64),
 }
@@ -49,6 +57,9 @@ fn decode(ret: u64) -> Result<u64, SyscallError> {
     Err(match ret.wrapping_neg() {
         1 => SyscallError::NoSuchSyscall,
         2 => SyscallError::BadAddress,
+        3 => SyscallError::InvalidArgument,
+        4 => SyscallError::NoSuchTask,
+        5 => SyscallError::PermissionDenied,
         code => SyscallError::Unknown(code),
     })
 }
@@ -110,6 +121,71 @@ pub fn uptime_ms() -> u64 {
         );
     }
     ret
+}
+
+/// `sysinfo(ptr, len)`: the kernel's report on itself (`abi::SysInfo`).
+pub fn sysinfo() -> Result<abi::SysInfo, SyscallError> {
+    let mut info = abi::SysInfo::zeroed();
+    let ret: u64;
+    // Safety: as for `read`: the kernel writes exactly `SYSINFO_SIZE` bytes
+    // at the pointer (it checks the whole range is ours first), and any bit
+    // pattern is a valid `SysInfo` (only integers and byte arrays).
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_SYSINFO => ret,
+            in("rdi") &raw mut info,
+            in("rsi") abi::SYSINFO_SIZE,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    decode(ret).map(|_| info)
+}
+
+/// `tasks(ptr, len)`: fills `records` with as many live tasks as fit and
+/// returns how many there are in all (more than `records.len()` means some
+/// were left out).
+pub fn tasks(records: &mut [abi::TaskInfo]) -> Result<usize, SyscallError> {
+    let ret: u64;
+    // Safety: as for `sysinfo`; the kernel writes whole records, at most
+    // `records.len()` of them.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_TASKS => ret,
+            in("rdi") records.as_mut_ptr(),
+            in("rsi") core::mem::size_of_val(records),
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    decode(ret).map(|count| count as usize)
+}
+
+/// `kill(id)`: asks the kernel to end user task `id`. Returns before the
+/// task has necessarily ended (it ends at its next safe point); aimed at
+/// the caller itself, it never returns.
+pub fn kill(id: u64) -> Result<(), SyscallError> {
+    let ret: u64;
+    // Safety: the kernel reads and writes no user memory here, but this is
+    // deliberately not `nomem`: aimed at the caller, the call ends the
+    // program, so the compiler must not sink earlier stores (a buffer, a
+    // static) past it or hoist later ones before it. `nostack` holds: the
+    // kernel never touches the user stack.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_KILL => ret,
+            in("rdi") id,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    decode(ret).map(|_| ())
 }
 
 /// `yield()`: lets another task run, returning when this one is next picked.

@@ -31,6 +31,9 @@
 //! | 3      | `SYS_YIELD`       | -          | 0                |
 //! | 4      | `SYS_READ`        | ptr, len   | bytes read (>= 1 unless len is 0; blocks) |
 //! | 5      | `SYS_UPTIME`      | -          | ms since boot    |
+//! | 6      | `SYS_SYSINFO`     | ptr, len   | bytes written (`len` must be `abi::SYSINFO_SIZE`) |
+//! | 7      | `SYS_TASKS`       | ptr, len   | live task count (`len`: a multiple of `abi::TASK_INFO_SIZE`; 0 = just count) |
+//! | 8      | `SYS_KILL`        | task id    | 0 (the task ends at its next safe point) |
 //!
 //! 0 is reserved so a program that forgot to set `rax` (fresh tasks start with
 //! every GPR zeroed, see `user::enter_user`) gets an error, not a write.
@@ -47,6 +50,9 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_READ: u64 = 4;
 pub const SYS_UPTIME: u64 = 5;
+pub const SYS_SYSINFO: u64 = 6;
+pub const SYS_TASKS: u64 = 7;
+pub const SYS_KILL: u64 = 8;
 
 /// Why a syscall failed. Returned to Ring 3 as `-(code)`; never a panic or a
 /// kill, since a bad request is the user program's problem, not the kernel's.
@@ -58,6 +64,14 @@ pub enum SyscallError {
     /// A pointer argument wasn't wholly inside mapped, user-accessible memory
     /// (user-*writable* memory, for a buffer the kernel fills).
     BadAddress = 2,
+    /// A length or value the syscall can't take: a `SYS_SYSINFO` buffer
+    /// that isn't exactly one record, a `SYS_TASKS` buffer that isn't whole
+    /// records.
+    InvalidArgument = 3,
+    /// `SYS_KILL` named no live task.
+    NoSuchTask = 4,
+    /// `SYS_KILL` named a kernel task.
+    PermissionDenied = 5,
 }
 
 impl SyscallError {
@@ -267,10 +281,17 @@ extern "C" fn syscall_handler(frame: *mut SyscallFrame) -> u64 {
         );
         crate::scheduler::exit();
     }
-    match dispatch(frame.rax, [frame.rdi, frame.rsi, frame.rdx]) {
+    let result = match dispatch(frame.rax, [frame.rdi, frame.rsi, frame.rdx]) {
         Ok(value) => value,
         Err(e) => e.to_return_value(),
-    }
+    };
+    // `scheduler::kill`'s main safe point. A kill aimed at this task while it
+    // was in here (by another task while it waited in `read`, or by its own
+    // `SYS_KILL`) takes effect on the way back to Ring 3: by now every lock
+    // and guard the syscall took has been dropped, and the frames being
+    // abandoned own nothing.
+    crate::scheduler::exit_if_killed();
+    result
 }
 
 /// Number -> handler. Kept as one `match` rather than a table of function
@@ -283,6 +304,9 @@ fn dispatch(number: u64, args: [u64; 3]) -> Result<u64, SyscallError> {
         SYS_YIELD => sys_yield(),
         SYS_READ => sys_read(args[0], args[1]),
         SYS_UPTIME => sys_uptime(),
+        SYS_SYSINFO => sys_sysinfo(args[0], args[1]),
+        SYS_TASKS => sys_tasks(args[0], args[1]),
+        SYS_KILL => sys_kill(args[0]),
         _ => Err(SyscallError::NoSuchSyscall),
     }
 }
@@ -398,6 +422,12 @@ fn sys_read(ptr: u64, len: u64) -> Result<u64, SyscallError> {
         if read > 0 {
             return Ok(read as u64);
         }
+        // Killed while waiting: stop, so `syscall_handler` can end the task
+        // without it first needing a key nobody may ever type. The value is
+        // never seen.
+        if crate::scheduler::kill_requested() {
+            return Ok(0);
+        }
         crate::scheduler::yield_now();
     }
 }
@@ -406,4 +436,69 @@ fn sys_read(ptr: u64, len: u64) -> Result<u64, SyscallError> {
 /// to validate; a program asking the kernel a question it can't answer itself.
 fn sys_uptime() -> Result<u64, SyscallError> {
     Ok(crate::interrupts::uptime_ms())
+}
+
+/// `sysinfo(ptr, len)`: copies one `abi::SysInfo` record to `ptr`.
+///
+/// `len` must be exactly `SYSINFO_SIZE`. Not "at least": a caller passing a
+/// different size has the wrong idea of the record, and filling part of it
+/// (or a bigger buffer's first bytes) would hand it numbers under the wrong
+/// names. The layout itself can't drift, since both sides compile the same
+/// file (`abi.rs`), so this catches a confused call, not a confused build.
+///
+/// The snapshot is taken first and copied after: `with_user_bytes_mut` holds
+/// `MAPPER` while it writes, and taking the scheduler, heap or framebuffer
+/// lock inside it would nest them for no reason. The snapshot has no side
+/// effects, so taking it before the buffer is validated costs a refused
+/// call nothing; a bad buffer still gets `BadAddress` with nothing written.
+fn sys_sysinfo(ptr: u64, len: u64) -> Result<u64, SyscallError> {
+    use crate::abi::SYSINFO_SIZE;
+
+    if len != SYSINFO_SIZE as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let info = crate::sysinfo::snapshot();
+    crate::user::with_user_bytes_mut(ptr, len, |buf| buf.copy_from_slice(info.as_bytes()))
+        .map(|()| len)
+        .map_err(|_| SyscallError::BadAddress)
+}
+
+/// `tasks(ptr, len)`: copies one `abi::TaskInfo` per live task to `ptr`, as
+/// many as fit, and returns how many tasks there are, so a caller whose
+/// buffer was too small can tell (like `snprintf`). `len == 0` just counts,
+/// without looking at `ptr`.
+///
+/// Kernel tasks are listed too, as Linux lists its kernel threads: an id,
+/// a name and a tick count give nothing away, and `kill` needs to be able to
+/// say no to something a user can see. The whole `len` is validated, not
+/// just the part written, the same rule as `SYS_READ`.
+fn sys_tasks(ptr: u64, len: u64) -> Result<u64, SyscallError> {
+    use crate::abi::{TASK_INFO_SIZE, TaskInfo};
+    use crate::scheduler::{MAX_TASKS, task_infos};
+
+    let mut records = [TaskInfo::zeroed(); MAX_TASKS];
+    let count = task_infos(&mut records);
+    if len == 0 {
+        return Ok(count as u64);
+    }
+    if len % TASK_INFO_SIZE as u64 != 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let fit = count.min((len / TASK_INFO_SIZE as u64) as usize);
+    let bytes = TaskInfo::slice_as_bytes(&records[..fit]);
+    crate::user::with_user_bytes_mut(ptr, len, |buf| buf[..bytes.len()].copy_from_slice(bytes))
+        .map(|()| count as u64)
+        .map_err(|_| SyscallError::BadAddress)
+}
+
+/// `kill(id)`: asks user task `id` to end (`scheduler::kill` has the rules
+/// and the safe points). Killing yourself works and never returns: the mark
+/// is seen by `syscall_handler` before this syscall gets back to Ring 3.
+fn sys_kill(id: u64) -> Result<u64, SyscallError> {
+    use crate::scheduler::KillError;
+
+    crate::scheduler::kill(id).map(|()| 0).map_err(|e| match e {
+        KillError::NoSuchTask => SyscallError::NoSuchTask,
+        KillError::KernelTask => SyscallError::PermissionDenied,
+    })
 }

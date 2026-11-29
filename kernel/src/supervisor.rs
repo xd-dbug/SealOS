@@ -25,7 +25,9 @@
 //!   program that can't get through its own startup three times running
 //!   won't on the fourth, and a back-off would just keep the screen
 //!   scrolling more slowly. Quick *clean* exits don't count, so a user (or
-//!   a test) typing `exit` fast is never mistaken for a crash.
+//!   a test) typing `exit` fast is never mistaken for a crash. Neither does
+//!   a `kill`: someone ended the program on purpose, which says nothing
+//!   about whether it can start.
 //! - **No type-ahead across runs.** Whatever is still in the input buffer
 //!   when a run starts is discarded first (`input::clear`). A Unix tty keeps
 //!   type-ahead because the terminal session owns it and carries it from the
@@ -40,15 +42,15 @@
 //!   and its image is freed by the next load (`user::map_image`), before the
 //!   next run starts.
 //!
-//! How a run ended is read from the global `user_exits`/`user_faults`
-//! counters: there is no process table to keep a per-task status in
+//! How a run ended is read from the global `user_exits`/`user_kills`/
+//! `user_faults` counters: there is no process table to keep a per-task status in
 //! (design-review item 33). That is only sound because one user task exists
 //! at a time (the single shared image, items 24/25), so whatever moved the
 //! counters while it ran was that task.
 
 use crate::interrupts::{last_user_fault, uptime_ms, user_faults};
 use crate::programs::USER_PANIC_EXIT_CODE;
-use crate::scheduler::{is_alive, yield_now};
+use crate::scheduler::{is_alive, user_kills, yield_now};
 use crate::syscall::{last_exit_code, user_exits};
 use crate::task::TaskId;
 use crate::user::SpawnUserError;
@@ -75,6 +77,9 @@ pub enum Ended {
     /// The kernel killed it for a fault (`interrupts::last_user_fault` says
     /// which exception, if it was one).
     Faulted,
+    /// `SYS_KILL` (`scheduler::kill`) ended it, typically the shell's own
+    /// `kill` aimed at itself.
+    Killed,
 }
 
 /// Why the supervisor stopped starting the program.
@@ -129,6 +134,7 @@ impl Supervisor {
         // Read before the spawn, so even a run that ends before the first
         // yield returns is seen to move them.
         let exits = user_exits();
+        let kills = user_kills();
         let faults = user_faults();
         let started = uptime_ms();
         let task = (self.spawn)().map_err(Stopped::Spawn)?;
@@ -140,11 +146,13 @@ impl Supervisor {
         // rather than in a `yield_now` (which reaps on the way out).
         crate::scheduler::reap();
 
-        // A user task only ends through `SYS_EXIT` or a kill.
+        // A user task only ends through `SYS_EXIT`, `kill`, or a fault.
         let ended = if user_exits() != exits {
             Ended::Exited(last_exit_code())
+        } else if user_kills() != kills {
+            Ended::Killed
         } else {
-            debug_assert_ne!(user_faults(), faults, "a user task ended without exiting or faulting");
+            debug_assert_ne!(user_faults(), faults, "a user task ended without exiting, a kill or a fault");
             Ended::Faulted
         };
         let crashed = matches!(ended, Ended::Faulted | Ended::Exited(USER_PANIC_EXIT_CODE));
@@ -170,6 +178,10 @@ impl Supervisor {
             Ended::Exited(code) => {
                 println!("{} exited with {}; {}", self.name, code, next);
                 serial_println!("{} exited with {}; {}", self.name, code, next);
+            }
+            Ended::Killed => {
+                println!("{} was ended by kill; {}", self.name, next);
+                serial_println!("{} was ended by kill; {}", self.name, next);
             }
             // `None`: killed outside an exception handler (the syscall
             // path's bad-return-address kill).

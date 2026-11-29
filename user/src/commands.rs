@@ -1,5 +1,5 @@
 //! What a parsed command *means*: which built-in a name selects, and the
-//! rules for `exit`'s argument. Like `line.rs`, nothing but `core` and no
+//! rules for `exit`'s and `kill`'s arguments. Like `line.rs`, nothing but `core` and no
 //! syscalls, so the root crate's `tests/shell_commands.rs` can include it
 //! with `#[path]` and test it on the host; the shell (`bin/shell.rs`) does
 //! the printing and the syscalls. Keep it free of `crate::` paths.
@@ -11,6 +11,9 @@ pub enum Builtin {
     Help,
     Echo,
     Uptime,
+    Fetch,
+    Ps,
+    Kill,
     Exit,
 }
 
@@ -28,6 +31,9 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { builtin: Builtin::Help, name: "help", usage: "help", about: "list the built-in commands" },
     BuiltinInfo { builtin: Builtin::Echo, name: "echo", usage: "echo [args]", about: "print the arguments" },
     BuiltinInfo { builtin: Builtin::Uptime, name: "uptime", usage: "uptime", about: "time since boot" },
+    BuiltinInfo { builtin: Builtin::Fetch, name: "fetch", usage: "fetch", about: "show system information" },
+    BuiltinInfo { builtin: Builtin::Ps, name: "ps", usage: "ps", about: "list running tasks" },
+    BuiltinInfo { builtin: Builtin::Kill, name: "kill", usage: "kill <id>", about: "end a user task (ids from ps)" },
     BuiltinInfo {
         builtin: Builtin::Exit,
         name: "exit",
@@ -72,6 +78,38 @@ pub fn exit_code(args: &[&str]) -> Result<u64, ExitArgError> {
     }
 }
 
+/// Why `kill`'s arguments were refused. Same number rules as `exit`, but
+/// the id is required: a `kill` with no target has nothing sensible to
+/// default to (the shell itself would be a surprising guess).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillArgError {
+    /// `kill` alone.
+    Missing,
+    /// `kill 1 2`. One task per command, so a typo can't take out a second
+    /// one.
+    TooManyArgs,
+    NotANumber,
+    Signed,
+    TooLarge,
+}
+
+/// `kill`'s arguments to the id of the task to end: exactly one, plain
+/// decimal digits, in `0..=u64::MAX`. Whether a task with that id exists,
+/// and whether it may be killed, is the kernel's call, not the parser's.
+pub fn kill_target(args: &[&str]) -> Result<u64, KillArgError> {
+    match args {
+        [] => Err(KillArgError::Missing),
+        [id] => parse_code(id).map_err(|e| match e {
+            ExitArgError::Signed => KillArgError::Signed,
+            ExitArgError::TooLarge => KillArgError::TooLarge,
+            ExitArgError::NotANumber | ExitArgError::TooManyArgs => KillArgError::NotANumber,
+        }),
+        _ => Err(KillArgError::TooManyArgs),
+    }
+}
+
+/// Plain decimal digits (leading zeros fine) to a `u64`: `exit`'s code and
+/// `kill`'s id follow the same rules. Never returns `TooManyArgs`.
 fn parse_code(arg: &str) -> Result<u64, ExitArgError> {
     let digits = match arg.strip_prefix(['+', '-']) {
         Some(rest) if is_digits(rest) => return Err(ExitArgError::Signed),

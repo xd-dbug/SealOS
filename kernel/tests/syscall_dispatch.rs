@@ -8,7 +8,7 @@ use bootloader_api::BootInfo;
 use core::panic::PanicInfo;
 use kernel::interrupts::{in_interrupt, ticks, uptime_ms, user_faults};
 use kernel::scheduler::{finished_count, yield_now};
-use kernel::syscall::{SYS_UPTIME, SyscallError};
+use kernel::syscall::{SYS_KILL, SYS_UPTIME, SyscallError};
 use kernel::user::{USER_STACK_TOP, spawn_user};
 use kernel::{BOOTLOADER_CONFIG, user_program};
 
@@ -16,7 +16,9 @@ use kernel::{BOOTLOADER_CONFIG, user_program};
 // two far out of range) each come back as an error, and the program keeps
 // running after every one of them to leave its marker. The first unused
 // number moves whenever a syscall is added (4 and 5 are `SYS_READ` and
-// `SYS_UPTIME` since W6); the assert in the test catches a stale one.
+// `SYS_UPTIME` since W6; 6, 7 and 8 `SYS_SYSINFO`, `SYS_TASKS` and
+// `SYS_KILL` since the stretch commands); the assert in the test catches a
+// stale one.
 //
 // The last call is `SYS_UPTIME` (5), the one syscall with no arguments and a
 // plain value back: it must dispatch, not fall into the unknown arm.
@@ -27,7 +29,7 @@ user_program!(
     xor eax, eax
     syscall
     mov [rbx - 8], rax
-    mov eax, 6
+    mov eax, 9
     syscall
     mov [rbx - 16], rax
     mov eax, 0x7fffffff
@@ -74,8 +76,9 @@ fn user_result(n: u64) -> u64 {
 #[test_case]
 fn unknown_syscall_returns_error_and_task_continues() {
     assert_eq!(user_faults(), 0);
-    // The program's `mov eax, 6` must name the first number past the table.
-    assert_eq!(SYS_UPTIME, 5, "a syscall was added: move the test's unused number");
+    // The program's `mov eax, 9` must name the first number past the table.
+    assert_eq!(SYS_UPTIME, 5);
+    assert_eq!(SYS_KILL, 8, "a syscall was added: move the test's unused number");
     let before = uptime_ms();
     spawn_user(unknown_program()).expect("spawn_user failed");
 

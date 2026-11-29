@@ -104,6 +104,9 @@ const HELP: &str = "built-in commands:\n\
 \x20 help         list the built-in commands\n\
 \x20 echo [args]  print the arguments\n\
 \x20 uptime       time since boot\n\
+\x20 fetch        show system information\n\
+\x20 ps           list running tasks\n\
+\x20 kill <id>    end a user task (ids from ps)\n\
 \x20 exit [code]  leave the shell (default code 0)\n";
 
 #[test_case]

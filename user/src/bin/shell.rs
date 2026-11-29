@@ -15,9 +15,11 @@
 #![no_std]
 #![no_main]
 
-use seal_user::commands::{BUILTINS, Builtin, ExitArgError, exit_code, find_builtin};
+use seal_user::abi::{TaskInfo, cpu_brand};
+use seal_user::commands::{BUILTINS, Builtin, ExitArgError, KillArgError, exit_code, find_builtin, kill_target};
 use seal_user::line::{Action, Command, LINE_CAPACITY, LineEditor, Parsed, parse};
-use seal_user::{print, println, read, uptime_ms, write};
+use seal_user::report::{render_fetch, render_tasks};
+use seal_user::{Console, SyscallError, print, println, read, uptime_ms, write};
 
 seal_user::entry!(main);
 
@@ -55,6 +57,57 @@ fn uptime() {
     println!("up {}.{:02} s", ms / 1000, ms % 1000 / 10);
 }
 
+/// `fetch`: the kernel's report (`SYS_SYSINFO`) plus the CPU's own name
+/// (`cpuid`, which needs no kernel), laid out by `report::render_fetch`.
+fn fetch() {
+    let info = match seal_user::sysinfo() {
+        Ok(info) => info,
+        Err(e) => {
+            println!("fetch: the kernel refused sysinfo: {:?}", e);
+            return;
+        }
+    };
+    let mut brand = [0u8; 48];
+    let cpu = cpu_brand(&mut brand);
+    let _ = render_fetch(&mut Console, &info, cpu);
+}
+
+/// Room for every task the kernel allows (`scheduler::MAX_TASKS`, which
+/// `fetch` reports as `max_tasks`). If it ever allows more, `ps` says how
+/// many it couldn't show rather than failing.
+const TASK_SLOTS: usize = 8;
+
+/// `ps`: one row per live task (`SYS_TASKS`), this shell first.
+fn ps() {
+    let mut records = [TaskInfo::zeroed(); TASK_SLOTS];
+    match seal_user::tasks(&mut records) {
+        Ok(total) => {
+            let _ = render_tasks(&mut Console, &records[..total.min(TASK_SLOTS)], total);
+        }
+        Err(e) => println!("ps: the kernel refused the task list: {:?}", e),
+    }
+}
+
+/// `kill <id>`. Prints nothing on success, like a Unix `kill`; the task
+/// ends at its next safe point. `kill` with this shell's own id ends the
+/// shell (the call never returns), and the supervisor starts a new one.
+fn kill(command: &Command) {
+    let id = match kill_target(command.args()) {
+        Ok(id) => id,
+        Err(KillArgError::Missing) => return println!("kill: usage: kill <id> (ids from ps)"),
+        Err(KillArgError::TooManyArgs) => return println!("kill: one task at a time"),
+        Err(KillArgError::NotANumber) => return println!("kill: not a task id: {}", command.args()[0]),
+        Err(KillArgError::Signed) => return println!("kill: no sign allowed: {}", command.args()[0]),
+        Err(KillArgError::TooLarge) => return println!("kill: too large: {}", command.args()[0]),
+    };
+    match seal_user::kill(id) {
+        Ok(()) => {}
+        Err(SyscallError::NoSuchTask) => println!("kill: no such task: {}", id),
+        Err(SyscallError::PermissionDenied) => println!("kill: task {} is a kernel task", id),
+        Err(e) => println!("kill: {:?}", e),
+    }
+}
+
 /// `exit [code]`. A refused argument is reported and the shell stays
 /// (`commands::exit_code` has the rules).
 fn exit(command: &Command) {
@@ -77,6 +130,9 @@ fn run(line: &str) {
             Some(Builtin::Help) => help(),
             Some(Builtin::Echo) => echo(&command),
             Some(Builtin::Uptime) => uptime(),
+            Some(Builtin::Fetch) => fetch(),
+            Some(Builtin::Ps) => ps(),
+            Some(Builtin::Kill) => kill(&command),
             Some(Builtin::Exit) => exit(&command),
             None => println!("{}: command not found", command.name),
         },

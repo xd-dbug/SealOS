@@ -58,7 +58,8 @@ bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 fn run_shell() {
     use kernel::supervisor::{Stopped, Supervisor};
 
-    let mut shell = Supervisor::new("shell", || kernel::user::spawn_user_elf(kernel::programs::SHELL));
+    let mut shell =
+        Supervisor::new("shell", || kernel::user::spawn_user_elf_named(kernel::programs::SHELL, "shell"));
     match shell.run(x86_64::instructions::hlt) {
         Stopped::CrashLoop => println!("no shell is running; the kernel is idle"),
         Stopped::Spawn(e) => println!("shell failed to load: {:?}", e),

@@ -593,8 +593,12 @@ pub fn init_pit() {
 ///    so it costs time, not correctness.
 /// 3. `_isr` is not dropped before the switch; `switch_from_isr` saves and
 ///    restores `ISR_DEPTH` around it instead.
+///
+/// It is also one of `scheduler::kill`'s safe points: a user task that was
+/// killed while it sat in the queue, and was preempted in Ring 3, ends here
+/// as soon as it is resumed, before `iretq` would take it back to its code.
 extern "x86-interrupt" fn timer_interrupt_handler(
-    _stack_frame: InterruptStackFrame)
+    stack_frame: InterruptStackFrame)
 {
     let _isr = IsrGuard::enter();
     TICKS.fetch_add(1, Ordering::Relaxed);
@@ -606,16 +610,29 @@ extern "x86-interrupt" fn timer_interrupt_handler(
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
     }
 
-    if !crate::scheduler::preemption_enabled() {
-        return;
-    }
-    // IF is still 0 (interrupt gate), which `select_next` requires through
-    // `switch`, so no other tick can select again in between.
-    if let Some((old_rsp, new_rsp)) = crate::scheduler::select_next() {
+    // Charges the tick to the running task and, with preemption on, picks
+    // the next one. IF is still 0 (interrupt gate), which the selection
+    // requires through `switch`, so no other tick can select again in
+    // between.
+    if let Some((old_rsp, new_rsp)) = crate::scheduler::on_tick() {
         // Safety: same contract as `yield_now`'s switch; in addition this is
         // a handler on the interrupted task's own stack, EOI is sent and no
         // lock is held.
         unsafe { switch_from_isr(old_rsp, new_rsp) };
+    }
+
+    // From here on we may be a task resumed long after it was preempted.
+    // Interrupted in Ring 3 means the kernel holds nothing for it (no lock,
+    // no half-done syscall), so a pending kill can take effect now. One
+    // interrupted in Ring 0 is left alone: it may be mid-syscall holding
+    // `MAPPER`, and ends on its way out of the syscall instead.
+    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 && crate::scheduler::kill_requested() {
+        crate::scheduler::note_kill();
+        // Safety: an interrupt handler on this task's own kernel stack (a
+        // Ring 3 interruption always lands on RSP0), IF=0, EOI sent, no lock
+        // held, and the task is never resumed. User tasks have heap stacks,
+        // as `exit_from_isr` requires.
+        unsafe { crate::scheduler::exit_from_isr() }
     }
 }
 
