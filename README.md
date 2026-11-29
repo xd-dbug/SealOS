@@ -8,20 +8,21 @@ A hobby x86_64 kernel written in Rust, built as pre-capstone / capstone (PRO390)
 - Boots via UEFI (OVMF firmware) in QEMU to a graphical framebuffer
 - Text output to the framebuffer (`println!`/`print!`) via software-rendered glyphs — not legacy VGA text mode, which isn't available under UEFI/GOP boot (see `docs/superpowers/specs/2026-07-09-vga-text-mode-design.md` for why)
 - Serial output over COM1 (`serial_println!`/`serial_print!`) via `uart_16550`
-- GDT with kernel and user (Ring 3) segments in `sysret` order, a dedicated Interrupt Stack Table (IST) entry for double faults, and a per-task TSS RSP0 updated on every task switch
-- IDT with breakpoint, double-fault, general-protection, and page-fault handlers, plus timer (IRQ0, PIT at 100 Hz) and keyboard (IRQ1) handlers behind remapped PICs
+- GDT with kernel and user (Ring 3) segments in `sysret` order, dedicated Interrupt Stack Table (IST) stacks for double faults, NMI and machine checks, and a per-task TSS RSP0 updated on every task switch
+- IDT with a handler for every CPU exception vector (Ring 3 faults kill the task, Ring 0 faults panic; the per-vector policy is a table in `kernel/src/interrupts.rs`), plus timer (IRQ0, PIT at 100 Hz), keyboard (IRQ1) and spurious-IRQ7 handlers behind remapped PICs
 - Physical memory management (bump + free-list physical frame allocator), paging (`OffsetPageTable` virtual memory mapper), and a kernel heap allocator (`linked_list_allocator`, exposing `Box`/`Vec`/`String` via `extern crate alloc`) — Layers 2–3 complete
 - Higher-half kernel: the kernel image is linked at `0xffff_ffff_8000_0000` (PML4 entry 511), all physical memory is mapped at `0xffff_8000_0000_0000`, and the heap lives at `0xffff_c000_0000_0000`, leaving the whole lower half free for future user address spaces
 - Kernel threads (Layer 4, Weeks 1-2): heap-backed task stacks, a naked-asm context switch, and a round-robin scheduler with a capped (`MAX_TASKS = 8`), allocation-free run queue; tasks can yield cooperatively, exit, or be preempted by the 10 ms timer tick. Heap use inside an interrupt handler is a checked panic (`allocator::GuardedHeap`)
-- Ring 3 (Layer 5, Week 3): one user image (code + NX stack) mapped in PML4[1] with `USER_ACCESSIBLE`, entered via `iretq` from an ordinary scheduled task; the timer preempts it, and a `#GP`/`#PF` from Ring 3 kills only that task. All tasks share one user image and one page table
+- Ring 3 (Layer 5, Week 3): one user image (code + NX stack) mapped in PML4[1] with `USER_ACCESSIBLE`, entered via `iretq` from an ordinary scheduled task; the timer preempts it, and any exception from Ring 3 (`#GP`, `#PF`, and since Week 7 `#DE`, `#UD`, `#DB` and the rest) kills only that task. All tasks share one user image and one page table
 - Syscalls (Layer 5, Week 4): `syscall`/`sysret` entry on the task's own kernel stack, with the ABI documented in `kernel/src/syscall.rs`; `write(ptr, len)` (to serial, after checking every page of the buffer is mapped user-accessible), `exit(code)` and `yield()`. Unknown numbers and bad pointers return error codes instead of faulting
 - User ELF programs (Layer 5, Week 5): a separate `user/` crate (own target spec and linker script, static non-PIE `ET_EXEC` with R-X / R-- / RW- segments) is built by `kernel/build.rs` and embedded with `include_bytes!`; `kernel/src/elf.rs` validates it as untrusted input (allocation-free, one error per check, W^X enforced) and `user::spawn_user_elf` maps its segments with per-segment permissions and runs it from `e_entry`
 - A shell (Layer 6, Week 6): the keyboard ISR queues decoded keys in a fixed, allocation-free buffer instead of printing them; `read(ptr, len)` hands them to Ring 3 (blocking while none are waiting, and refusing any buffer the program itself couldn't write); `write` now also draws on the framebuffer console, which understands backspace. `cargo run` boots into `user/src/bin/shell.rs`: a `seal> ` prompt, line editing with backspace, and the built-ins `help`, `echo`, `uptime` and `exit [code]`
-- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device
+- Shell hardening (Layer 6, Week 7): an overlong line is refused instead of running the part that fit; Ctrl-C cancels a line and Ctrl-D at an empty prompt exits (the keyboard now delivers Ctrl+letter as control bytes); `exit` refuses signed, oversized and non-numeric codes; the console scrolls instead of clearing; and `kernel/src/supervisor.rs` restarts the shell after any exit or fault, drops type-ahead meant for the old one, and gives up only after three crashes in a row on startup
+- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`, `user_exceptions`, `kernel_invalid_opcode`, `shell_restart`, `shell_malformed_input`) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device
 - `cargo run` and `cargo test` both work end-to-end, cross-compiling the kernel and launching QEMU automatically
 
 **Not implemented yet:**
-- A test that drives the real keyboard IRQ with scancodes (everything after decoding is tested through `input::push_key`/`inject`; the handler itself works interactively; see the "Done" table below)
+- A test that drives the real keyboard IRQ (the scancode decoder is tested through `input::push_scancode`, but the port read and EOI only interactively; see the "Done" table below)
 - Clearing the bootloader's leftover lower-half identity mapping (PML4[0]) before per-process page tables (see the "Done" table below)
 - Per-process address spaces, and so a shell that can run other programs (the shell has built-ins only). Ring 3 exists but every user task shares one user image and page table; kernel tasks are threads on that same table, and their stacks have no guard page (an overflow is only caught by a canary check at switch time)
 
@@ -29,7 +30,7 @@ If something in the code looks unfinished or stubbed, it probably is — this pr
 
  **Done**
 
-Every subsystem in `kernel/src/` checked line-by-line against the actual repo state and its passing tests, since "done" is easy to over-claim from memory. Organized by the pre-capstone Layer 1–3 scope (bootloader, framebuffer/serial, GDT/IDT, hardware interrupts, physical memory, paging, heap). Each row cites the code/test that backs it — recheck it yourself if it matters for something you're relying on, since this decays the same way the bullets above do. Layer 4+ (kernel-thread scheduling, Ring 3, syscalls, a shell) started 2026-10-05; that work (kernel-thread scheduling in Weeks 1-2, Ring 3 in Week 3, syscalls in Week 4, ELF loading in Week 5, the shell in Week 6) is described in the bullets above and the "Testing" list below and isn't evaluated in these tables.
+Every subsystem in `kernel/src/` checked line-by-line against the actual repo state and its passing tests, since "done" is easy to over-claim from memory. Organized by the pre-capstone Layer 1–3 scope (bootloader, framebuffer/serial, GDT/IDT, hardware interrupts, physical memory, paging, heap). Each row cites the code/test that backs it — recheck it yourself if it matters for something you're relying on, since this decays the same way the bullets above do. Layer 4+ (kernel-thread scheduling, Ring 3, syscalls, a shell) started 2026-10-05; that work (kernel-thread scheduling in Weeks 1-2, Ring 3 in Week 3, syscalls in Week 4, ELF loading in Week 5, the shell in Weeks 6-7) is described in the bullets above and the "Testing" list below and isn't evaluated in these tables.
 
 Current test suite backing all the "proven" claims below: **110 tests across 32 test binaries** (the `lib` and `main` unit-test binaries plus 30 integration binaries: 104 `#[test_case]`s, and the six `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of this check.
 
@@ -56,10 +57,11 @@ Current test suite backing all the "proven" claims below: **110 tests across 32 
 | Item | Status | Evidence |
 |---|---|---|
 | GDT with kernel code/data, user data/code segments + TSS | Done | `gdt.rs`; proven by `kernel/tests/gdt_rsp0.rs` (RSP0 tracks the running task) and the `ring3_*` tests |
-| Dedicated IST stack for double faults | Done | `gdt.rs`'s `DOUBLE_FAULT_IST_INDEX`, wired to `interrupts.rs`'s `double_fault` handler |
+| Dedicated IST stacks for double faults, NMI and `#MC` | Done | `gdt.rs`'s `DOUBLE_FAULT_IST_INDEX`, `NMI_IST_INDEX`, `MACHINE_CHECK_IST_INDEX`, wired to `interrupts.rs`'s handlers |
 | Breakpoint (`#BP`) handler | Done | `interrupts.rs`; proven by `test_breakpoint_exception` |
 | Double fault (`#DF`) handler | Done | Proven by `kernel/tests/stack_overflow.rs` (deliberate stack overflow, confirmed caught rather than triple-faulting) |
 | Page fault (`#PF`) handler | Done | Proven by `kernel/tests/page_fault.rs` (deliberate unmapped-address access, confirmed caught rather than triple-faulting/hanging); a Ring 3 `#PF` kills the task (`ring3_page_fault.rs`, `ring3_faults.rs`) |
+| The remaining exception vectors (`#DE`, `#DB`, NMI, `#OF`, `#BR`, `#UD`, `#NM`, `#TS`, `#NP`, `#SS`, `#MF`, `#AC`, `#MC`, `#XM`, `#VE`, `#CP`, `#HV`, `#VC`, `#SX`) | Done (W7) | `interrupts.rs`'s `user_fault_handler!` and the policy table above it; proven by `kernel/tests/user_exceptions.rs` (Ring 3 `#DE`, `#UD`, `#DB`, a non-canonical stack push; NMI and spurious IRQ7 return) and `kernel_invalid_opcode.rs` (Ring 0 `#UD` panics). `#SS`/`#AC` can't be raised from Ring 3 under QEMU's TCG emulator |
 | General-protection fault (`#GP`) handler | Done | `interrupts.rs`; reports the selector error code and whether ring 0 or ring 3 faulted, then panics for Ring 0 faults and kills only the task for Ring 3 faults. Proven by `kernel/tests/general_protection.rs`, `ring3_gp.rs`, `ring3_faults.rs` (non-canonical access, confirmed caught by the real handler rather than escalating to `#DF`) |
 
 **4. Hardware interrupts (PIC / timer / keyboard)** — implemented, keyboard unproven by automated test:
@@ -68,7 +70,8 @@ Current test suite backing all the "proven" claims below: **110 tests across 32 
 |---|---|---|
 | PIC remapping (vectors 32/40, off the colliding BIOS defaults) | Done | `interrupts.rs`'s `PIC_1_OFFSET`/`PIC_2_OFFSET`, `PICS.lock().initialize()` in `kernel::init()` |
 | Timer (IRQ0) handler + EOI | Done | `timer_interrupt_handler`, `AtomicU64` tick counter, PIT programmed to 100 Hz by `init_pit`; proven by `test_timer_ticks_increase` (and, for preemption, `kernel/tests/preemption.rs`) |
-| Keyboard (IRQ1) handler + EOI | Implemented, partly test-proven | `keyboard_interrupt_handler` decodes PS/2 scancodes via `pc-keyboard` and queues the bytes in `input.rs` for `SYS_READ` (it no longer prints) — works interactively (`cargo run`), and `kernel/tests/input_buffer.rs` covers everything from the decoded key onward, but no test injects a raw scancode through the IRQ itself |
+| Keyboard (IRQ1) handler + EOI | Implemented, partly test-proven | `keyboard_interrupt_handler` reads the scancode and hands it to `input::push_scancode`, which decodes it via `pc-keyboard` (Ctrl+letter mapped to control bytes) and queues the bytes for `SYS_READ` (it no longer prints) — works interactively (`cargo run`), and `kernel/tests/input_buffer.rs` covers everything from the scancode onward (`push_scancode`), but no test raises IRQ1 itself, so the port read and EOI are proven only interactively |
+| Spurious IRQ7 | Done (W7) | `spurious_interrupt_handler` counts it and sends no EOI; before W7 the vector had no gate, so a spurious IRQ escalated to `#DF`. Proven by `kernel/tests/user_exceptions.rs` |
 
 **5. Physical memory manager** — fully done:
 
@@ -130,7 +133,8 @@ Three independent Cargo projects live in this repo:
         ├── scheduler.rs  # round-robin run queue, spawn/yield/exit, timer preemption hook, per-task RSP0
         ├── user.rs       # Ring 3 image mapping (raw + ELF), spawn_user/spawn_user_elf/enter_user, user-pointer checks
         ├── syscall.rs    # syscall/sysret entry stub, the syscall ABI, write/exit/yield/read/uptime
-        ├── input.rs      # fixed keyboard input buffer: the ISR pushes, SYS_READ pops
+        ├── input.rs      # keyboard decoder + fixed input buffer: the ISR pushes, SYS_READ pops
+        ├── supervisor.rs # keeps the shell running: restart policy, crash-loop guard
         ├── elf.rs        # allocation-free ELF64 validation
         └── programs.rs   # user programs embedded with include_bytes!
 └── user/                # "seal_user" — Ring 3 programs, built by kernel/build.rs
@@ -139,8 +143,9 @@ Three independent Cargo projects live in this repo:
     └── src/
         ├── lib.rs       # syscall wrappers, print!, panic handler, entry! (_start)
         ├── line.rs      # the shell's line editor and parser (no syscalls; host-tested)
+        ├── commands.rs  # built-in lookup and `exit`'s argument rules (no syscalls; host-tested)
         ├── bin/hello.rs # the W5 proof program
-        └── bin/shell.rs # the W6 shell: prompt, built-ins
+        └── bin/shell.rs # the shell: prompt, built-ins
 ```
 
 **Why separate crates:** `kernel` needs its own target spec, its own `build-std` configuration, and `no_std`. Keeping it a fully separate Cargo project (its own `target/` directory, its own `.cargo/config.toml`) avoids a workspace deadlock where a nested `cargo build` inside `build.rs` blocks on the same build lock as the outer build. `user/` is separate for the same reason one level down (`kernel/build.rs` builds it into `user/target`), and because user programs need a different target: linked low in the user half, not at the kernel's address with `code-model: kernel`.
@@ -200,11 +205,15 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `syscall_exit_yield.rs` — the W4 deliverable: one user program writes, yields to a kernel task, writes again and exits with a code, in an exact interleaving, with its stack reaped
   - `elf_loader.rs` — ELF segments are mapped with permissions from `p_flags`, file bytes copied, `.bss` zeroed, and a reload reuses exactly the previous frames
   - `elf_exec.rs` — the W5 deliverable: the embedded `hello` ELF runs at Ring 3, checks its own `.data`/`.bss`, and exits cleanly; a corrupted copy is rejected before anything is mapped
-  - `input_buffer.rs` — the keyboard buffer keeps order across wraparound, never returns a stale byte, drops the newest key when full, and maps keys to terminal bytes
-  - `console.rs` — the console cursor after text, newline, backspace (also at column 0), and after a Ring 3 `write`
+  - `input_buffer.rs` — the keyboard buffer keeps order across wraparound, never returns a stale byte, drops the newest key when full, and maps keys to terminal bytes (Ctrl+C/Ctrl+D as control bytes, through the real scancode decoder)
+  - `console.rs` — the console cursor after text, newline, backspace (also at column 0), and after a Ring 3 `write`; output past the last row scrolls up one line instead of clearing
   - `syscall_read.rs` — `read` fills a writable user buffer, returns short when less is buffered, blocks until input arrives, and rejects kernel, non-canonical, read-only and straddling buffers without consuming input
   - `shell_session.rs` — the W6 deliverable: scripted keystrokes drive the embedded shell and the transcript of everything it writes (echo and backspace included) matches exactly; `exit 7` ends it cleanly
-- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host
+  - `user_exceptions.rs` — Ring 3 `#DE`, `#UD`, `#DB` and a non-canonical stack push each kill only their task, through the right handler, while a kernel task keeps running
+  - `kernel_invalid_opcode.rs` — the same kind of exception from Ring 0 still panics
+  - `shell_restart.rs` — the supervisor restarts the shell after exits and faults without leaking heap or frames, drops type-ahead, and stops after three quick crashes in a row
+  - `shell_malformed_input.rs` — the W7 deliverable: control bytes, invalid UTF-8, a 200-character line, 17 arguments, near-miss names, Ctrl-C, bad `exit` codes and a flood bigger than the input buffer, after which `echo ok` prints `ok`, the transcript matches exactly, nothing faulted, and Ctrl-D exits cleanly
+- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit` code rules (`user/src/commands.rs`)
 
 A test binary reports success or failure by writing an exit code to QEMU's `isa-debug-exit` I/O port; `runner` reads QEMU's process exit code and translates it back into something `cargo test` understands.
 
