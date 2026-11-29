@@ -10,6 +10,14 @@ use x86_64::VirtAddr;
 /// Global handle to the frame allocator, set up once by `kernel::init()`.
 pub static FRAME_ALLOCATOR: OnceCell<Mutex<BootInfoFrameAllocator>> = OnceCell::uninit();
 
+/// Frames the global allocator has handed out and not had back: the heap's,
+/// page tables', user images'. `None` before `kernel::init`. For tests that
+/// check repeated user-program loads return frames as well as heap (no ISR
+/// takes this lock, so a plain `lock` is fine).
+pub fn frames_in_use() -> Option<usize> {
+    FRAME_ALLOCATOR.get().map(|allocator| allocator.lock().in_use())
+}
+
 /// Global handle to the virtual memory mapper, set up once by `kernel::init()`
 /// right after `FRAME_ALLOCATOR` — creating a mapping needs frames to back
 /// the page tables it walks or extends, so the two globals are natural
@@ -36,6 +44,10 @@ pub struct BootInfoFrameAllocator {
     physical_memory_offset: VirtAddr,
     next: usize,
     free_list_head: Option<PhysFrame>,
+    /// Frames handed out and not yet returned. Bookkeeping only (nothing
+    /// decides anything by it); exists so tests can show that repeatedly
+    /// loading and replacing a user image doesn't leak frames.
+    in_use: usize,
 }
 
 impl BootInfoFrameAllocator {
@@ -57,7 +69,13 @@ impl BootInfoFrameAllocator {
             physical_memory_offset,
             next: 0,
             free_list_head: None,
+            in_use: 0,
         }
+    }
+
+    /// Frames allocated through this allocator and not yet freed.
+    pub fn in_use(&self) -> usize {
+        self.in_use
     }
 
     /// Every 4 KiB-aligned frame inside the map's `Usable` regions, in
@@ -159,11 +177,15 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
             let next = unsafe { self.frame_ptr(frame).read() };
             self.free_list_head = (next != FREE_LIST_END)
                 .then(|| PhysFrame::containing_address(PhysAddr::new(next)));
+            self.in_use += 1;
             return Some(frame);
         }
 
         let frame = self.usable_frames().nth(self.next);
         self.next += 1;
+        if frame.is_some() {
+            self.in_use += 1;
+        }
         frame
     }
 }
@@ -193,6 +215,9 @@ impl FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
         // write back out.
         unsafe { self.frame_ptr(frame).write(next) };
         self.free_list_head = Some(frame);
+        // Saturating: the lib tests free frames they got from their own
+        // allocator copies into a fresh one, which never counted them.
+        self.in_use = self.in_use.saturating_sub(1);
     }
 }
 

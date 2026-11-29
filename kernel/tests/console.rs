@@ -11,11 +11,16 @@
 //!
 //! The test harness reports over serial only, so nothing but these tests
 //! moves the cursor. Each test starts with a newline (column 0, some row) and
-//! stays within a few rows, far from the clear-screen at the bottom.
+//! stays within a few rows, far from the bottom of the screen, except the
+//! scrolling test (#65), which runs off the bottom on purpose. On the last
+//! row a newline no longer moves the cursor down, which would break the tests
+//! that expect `row + 1`, and the harness runs tests in name order, not file
+//! order, so that test clears the screen when it is done instead of relying
+//! on running last.
 
 use bootloader_api::BootInfo;
 use core::panic::PanicInfo;
-use kernel::framebuffer::{columns, cursor};
+use kernel::framebuffer::{clear, columns, cursor, row_fingerprint, row_is_blank, rows};
 use kernel::scheduler::{ready_count, set_preemption, yield_now};
 use kernel::syscall::user_exits;
 use kernel::user::spawn_user;
@@ -155,4 +160,62 @@ fn user_write_moves_the_console_cursor() {
     }
     assert_eq!(user_exits(), exits + 1, "the program did not exit cleanly");
     assert_eq!(at(), (2, row));
+}
+
+fn fingerprint(row: usize) -> u64 {
+    row_fingerprint(row).expect("row off the screen")
+}
+
+fn blank(row: usize) -> bool {
+    row_is_blank(row).expect("row off the screen")
+}
+
+/// #65: a newline on the last row scrolls the screen up one line instead of
+/// clearing it. Rows are compared by pixel fingerprint, so this checks what
+/// is actually on screen, not a record of it.
+#[test_case]
+fn output_past_the_last_row_scrolls_by_one_line() {
+    let rows = rows().unwrap();
+    let last = rows - 1;
+    // Down to the third row from the bottom, then label the last three.
+    fresh_line();
+    while at().1 < last - 2 {
+        print!("\n");
+    }
+    print!("first\nsecond\nthird");
+    assert_eq!(at(), (5, last));
+    let before = [fingerprint(last - 2), fingerprint(last - 1), fingerprint(last)];
+    // Distinct labels, or "moved up" couldn't be told from "stayed put".
+    assert!(
+        before[0] != before[1] && before[1] != before[2] && before[0] != before[2],
+        "the labels drew alike"
+    );
+    assert!(!blank(last), "nothing was drawn on the last row");
+
+    // The newline that has nowhere to go.
+    print!("\n");
+    assert_eq!(at(), (0, last), "the cursor left the last row");
+    assert_eq!(fingerprint(last - 3), before[0], "row N did not move to row N-1");
+    assert_eq!(fingerprint(last - 2), before[1]);
+    assert_eq!(fingerprint(last - 1), before[2]);
+    assert!(blank(last), "the new bottom row was not blanked");
+    // A clear would have blanked these too.
+    assert!(!blank(last - 3) && !blank(last - 1), "the screen was cleared");
+
+    // A wrap on the last row scrolls the same way: the full row moves up and
+    // the glyph that didn't fit starts the new bottom row.
+    let columns = columns().unwrap();
+    for _ in 0..columns {
+        print!("x");
+    }
+    assert_eq!(at(), (columns, last));
+    let full_row = fingerprint(last);
+    print!("y");
+    assert_eq!(at(), (1, last));
+    assert_eq!(fingerprint(last - 1), full_row, "the wrapped row did not move up");
+    assert_eq!(fingerprint(last - 2), before[2], "older rows did not move up with it");
+
+    // Leave room below the cursor for whichever test runs next.
+    clear();
+    assert_eq!(at(), (0, 0));
 }

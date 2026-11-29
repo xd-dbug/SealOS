@@ -17,6 +17,7 @@
 
 #![no_std]
 
+pub mod commands;
 pub mod line;
 
 use core::fmt;
@@ -127,18 +128,16 @@ pub fn yield_now() {
     debug_assert_eq!(ret, 0);
 }
 
-/// `exit(code)`: ends this task. The kernel never returns from it; the loop
+/// `exit(code)`: ends this task. The kernel never returns from it; the `ud2`
 /// after `syscall` only exists so this asm block can honestly be `noreturn`.
-/// It spins rather than `ud2`s: `#UD` has no handler and would escalate to a
-/// kernel `#DF` panic (design-review item 34).
+/// If the kernel ever did return, the `#UD` would get this task killed as a
+/// fault (contained since #64), a visible failure rather than a silent spin.
 pub fn exit(code: u64) -> ! {
     // Safety: `SYS_EXIT` takes one argument and does not return.
     unsafe {
         core::arch::asm!(
             "syscall",
-            "2:",
-            "pause",
-            "jmp 2b",
+            "ud2",
             in("rax") SYS_EXIT,
             in("rdi") code,
             options(nostack, noreturn),

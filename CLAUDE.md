@@ -26,8 +26,9 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   on) and `user/linker.ld` (static non-PIE `ET_EXEC` at `USER_ELF_BASE = 0x80_0040_0000`, one
   page-aligned `PT_LOAD` each for R-X, R--, RW-). `src/lib.rs` is the runtime (syscall wrappers
   mirroring `syscall.rs`'s ABI, `print!`, a panic handler that exits 101, `entry!` for a naked
-  `_start`); `src/line.rs` is the shell's syscall-free line editor and parser (W6, tested on the
-  host); `src/bin/*.rs` are the programs (`hello`, `shell`). `kernel/build.rs` builds it (nested `cargo build
+  `_start`); `src/line.rs` is the shell's syscall-free line editor and parser and `src/commands.rs`
+  its built-in table and `exit` argument rules (W6/W7, both tested on the host); `src/bin/*.rs` are
+  the programs (`hello`, `shell`). `kernel/build.rs` builds it (nested `cargo build
   --release` with its own `--target-dir user/target`, never the kernel's: the outer cargo holds
   that lock) and `kernel/src/programs.rs` embeds the result with `include_bytes!`.
 
@@ -39,9 +40,10 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   so on a clean checkout run `cargo build` (or `cargo run`) from the repo root first. Each test
   binary boots in its own QEMU instance; results are reported over a virtual serial port and via
   QEMU's `isa-debug-exit` device, translated back into a normal 0/1 process exit code for cargo.
-  `cargo test` from the repo root runs the two host-side tests: `tests/user_elf.rs` (checks the
-  built user ELFs with `readelf`, so needs binutils) and `tests/shell_line.rs` (the shell's
-  editor/parser, `user/src/line.rs` included with `#[path]`).
+  `cargo test` from the repo root runs the three host-side tests: `tests/user_elf.rs` (checks the
+  built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
+  editor/parser, `user/src/line.rs` included with `#[path]`) and `tests/shell_commands.rs`
+  (`user/src/commands.rs`, the same way).
   For the full exit-code plumbing and how to tell a real test failure apart from a triple fault
   or hang, see the `qemu-test-diagnostician` agent below.
 - Requires a pinned nightly toolchain (`rust-toolchain.toml`: `nightly-2026-07-19`, includes
@@ -117,12 +119,24 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   heap lock only under `without_interrupts`. `ISR_DEPTH` describes the running context, so an
   ISR-driven task switch goes through `interrupts::switch_from_isr` (swap to 0 → `switch` →
   restore), never a plain `switch` or an early guard drop. An ISR may take only locks mainline
-  holds with IF=0 (`SCHEDULER`, `input.rs`'s `INPUT`, the framebuffer `WRITER` for the exception
-  handlers that print, and `PICS`, so any mainline `PICS.lock()` after `sti` needs
-  `without_interrupts`), and sends EOI before switching. A `#GP`/`#PF` from CPL 3 retires the
-  task instead of panicking: `kill_user_task` → `scheduler::exit_from_isr` (same `ISR_DEPTH`
-  hand-off via `switch_from_isr`; frees nothing, `reap` frees later) and bumps `user_faults()`.
-  CPL 0 `#GP` panics; CPL 0 `#PF` halts.
+  holds with IF=0 (`SCHEDULER`, `input.rs`'s `INPUT` and `KEYBOARD` decoder, the framebuffer
+  `WRITER` for the exception handlers that print, and `PICS`, so any mainline `PICS.lock()` after
+  `sti` needs `without_interrupts`), and sends EOI before switching. **NMI ignores IF, so its
+  handler takes no lock at all** (it only bumps `nmi_count()`).
+- **Exceptions (W7, #64)**: every vector the `x86_64` crate lets us set has a handler; the
+  per-vector policy is a table above `user_fault_handler!` in `interrupts.rs`. "Contain": from
+  CPL 3 the task is retired (`kill_user_task` → `scheduler::exit_from_isr`, same `ISR_DEPTH`
+  hand-off via `switch_from_isr`; frees nothing, `reap` frees later), counted in `user_faults()`,
+  with the vector in `last_user_fault()`; from CPL 0 it panics with a `concat!`ed literal message
+  (`"EXCEPTION: <NAME> in kernel mode"`). Exceptions: CPL 0 `#PF` halts, `#BP` at CPL 0 reports and
+  resumes, `#DF`/`#MC` always panic, NMI is counted and ignored. A selector-format error code
+  (`#TS`/`#NP`/`#SS`/`#GP`) with EXT set panics even from CPL 3 (the CPU faulted delivering an
+  external event, not running the user's instruction). The handler signature must match whether
+  the CPU pushes an error code (the macro's `error_code`/`selector_error_code` forms). `#DF`, NMI
+  and `#MC` have their own IST stacks (`gdt::{DOUBLE_FAULT,NMI,MACHINE_CHECK}_IST_INDEX`, from
+  `new_ist_stack!`), since NMI/`#MC` can land in the syscall stub's user-RSP windows. Vector 39
+  (spurious IRQ7) has a handler that sends no EOI. QEMU's TCG raises `#GP`, not `#SS`, for a
+  non-canonical stack access and doesn't do `#AC`, so no test reaches those handlers.
 - **Ring 3 (Layer 5 W3)**:
   - GDT order is fixed by `sysret`: null, kernel code, kernel data, user data, user code, TSS.
     `gdt::init` loads SS/DS/ES with kernel data. The TSS lives in an `UnsafeCell` wrapper;
@@ -165,42 +179,62 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   segment pages recorded in `LOADED` so the next load frees exactly those (plus the fixed stack),
   and the entry point stored in `ENTRY` for the argument-less `user_task_entry`. A file that fails
   `parse` never reaches the page tables. The stack is still the fixed W3 one, below the ELF.
-- **Shell and keyboard input (Layer 6 W6)**:
-  - `kernel/src/input.rs` — the keyboard ISR no longer prints; `push_key` maps a `DecodedKey` to
-    bytes (Enter `\n`, Backspace `0x08`, Unicode as UTF-8, `\r` folded to `\n`, `RawKey`s
+- **Shell and keyboard input (Layer 6 W6, hardened in W7)**:
+  - `kernel/src/input.rs` — the keyboard ISR no longer prints; it reads port 0x60 and calls
+    `push_scancode`, which runs the `pc_keyboard` decoder (`KEYBOARD`, moved here from
+    `interrupts.rs` in W7 so tests can feed it scancodes) with `CONTROL_HANDLING =
+    MapLettersToUnicode`: Ctrl+letter arrives as its control byte (Ctrl-C `0x03`, Ctrl-D `0x04`;
+    deliberately also Ctrl-H = backspace, Ctrl-J/Ctrl-M = Enter). `push_key` maps a `DecodedKey`
+    to bytes (Enter `\n`, Backspace `0x08`, Unicode as UTF-8, `\r` folded to `\n`, `RawKey`s
     dropped) into a fixed 256-byte ring behind a const-initialized `spin::Mutex` (two producers,
     the ISR and the test hook `input::inject`, so not a lock-free SPSC ring), every access under
     `without_interrupts`. Full buffer: the **newest** key is dropped, whole (never half a UTF-8
-    sequence), and counted in `dropped()`. Echo is the reader's job.
+    sequence), and counted in `dropped()`. Echo is the reader's job. `clear()` returns how many
+    bytes it discarded.
   - `SYS_READ(ptr, len)` — `user::with_user_bytes_mut` requires `PRESENT | USER_ACCESSIBLE |
     WRITABLE` at all four levels (so `read` can't be aimed at read-only text) and validates
     *before* any input is taken; a bad pointer returns `BadAddress` and eats no keystroke. With
     nothing buffered it blocks by polling: `yield_now` in a loop with no lock held (no wait
     queues); `len == 0` returns 0 at once. `SYS_UPTIME` returns `interrupts::uptime_ms()`.
   - Console: `framebuffer::Writer` treats `\x08` as cursor-back-one-cell (stops at column 0,
-    like a VT100; erasing is `"\x08 \x08"`), and exposes `framebuffer::cursor()`/`columns()` (in
-    character cells) for tests. Still no scrolling: a full screen is cleared.
+    like a VT100; erasing is `"\x08 \x08"`). A newline or wrap on the last row scrolls up one
+    text line (W7, #65) by copying the framebuffer within itself (`copy_within`, ~3.8 MiB, ~0.8 ms
+    under TCG, all with IF=0 since `_print` masks interrupts); nothing clears the screen except
+    `init` and the test hook `framebuffer::clear()`. Test hooks: `cursor()`/`columns()`/`rows()`
+    (character cells), `row_fingerprint(row)` (FNV-1a of a text row's pixels), `row_is_blank`.
   - `user/src/bin/shell.rs` (embedded as `programs::SHELL`) — prompt `seal> `, reads through
     `SYS_READ`, echoes what the line editor accepts, built-ins `help`, `echo`, `uptime`, `exit
-    [code]` from one `BUILTINS` table; unknown names print `<name>: command not found`. The
-    editor (`user/src/line.rs`) is ASCII-only with a fixed 100-byte line and 16 arguments; no
-    `run <program>` (single shared image).
-  - `kernel_main` → `run_shell`: spawns the shell and turns the boot task into the idle task
-    (`yield_now` + `hlt`). A clean `exit` is reported and a new shell started; a shell killed by
-    a fault is not restarted.
+    [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
+    names print `<name>: command not found`. The editor (`user/src/line.rs`) is ASCII-only with
+    a fixed 100-byte line and 16 arguments. W7: bytes past the cap are *counted* (`overflow`), not
+    stored or echoed; Enter on such a line is `Action::TooLong` (`line too long (max 100)`), and
+    backspace removes unseen bytes first, so erasing back under the cap makes the line valid
+    again. Ctrl-C is `Action::Cancel` (`^C`, new prompt, also clears an overlong line); Ctrl-D is
+    `Action::EndOfInput` on an empty line (prints `exit`, exits 0) and ignored otherwise.
+    `commands::exit_code`: digits only, `0..=u64::MAX`; signs (`+5`, `-1`), overflow, non-digits
+    and two arguments are refused with distinct messages. No `run <program>` (single image).
+  - `kernel/src/supervisor.rs` (W7, #62) — `kernel_main` → `run_shell` → `Supervisor::run(hlt)`;
+    the boot task is the idle task (`yield_now` + `idle`). Any ending (exit with any code, or a
+    fault) is reported and restarted; `MAX_QUICK_CRASHES = 3` crashes in a row (fault, or exit
+    101) each within `STARTUP_GRACE_MS = 1000` of starting stop it (`Stopped::CrashLoop`). Input
+    left in the buffer is discarded before each start (no type-ahead into a new shell). It waits
+    on the task with `scheduler::is_alive(id)` and classifies the ending by the
+    `user_exits()`/`user_faults()` deltas (sound only with one user task at a time). The program
+    is a `Spawner` fn, so tests pass raw faulting programs; `run_once` drives one run.
 - **Text output**: the kernel renders text by software-blitting glyphs onto a UEFI GOP pixel
   framebuffer (`kernel/src/framebuffer.rs`, via `noto-sans-mono-bitmap`), not the legacy VGA text
   buffer at `0xb8000` — that address doesn't exist under a UEFI-only `bootloader` 0.11+ setup. See
   `docs/superpowers/specs/2026-07-09-vga-text-mode-design.md` for the full rationale (this one
   file *is* tracked in git despite `/docs` being gitignored — it was committed before the ignore
   rule). Serial output (`kernel/src/serial.rs`, `uart_16550`) is what tests report through.
-- **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus thirty
-  integration test binaries under `kernel/tests/`, each with different semantics. Six
-  (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
-  `ring3_page_fault`) set `harness = false` in
-  `kernel/Cargo.toml`; the rest use the normal custom test harness. Tests that assert an exact
+- **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus
+  thirty-four integration test binaries under `kernel/tests/`, each with different semantics.
+  Seven (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
+  `ring3_page_fault`, `kernel_invalid_opcode`) set `harness = false` in
+  `kernel/Cargo.toml`; the rest use the normal custom test harness, which runs a binary's
+  `#[test_case]`s **in name order, not file order**. Tests that assert an exact
   interleaving (`cooperative_yield`, `run_queue`, `task_exit`, `syscall_exit_yield`, `elf_exec`, `console`,
-  `syscall_read`, `shell_session`) call
+  `syscall_read`, `shell_session`, `shell_restart`, `shell_malformed_input`) call
   `scheduler::set_preemption(false)` after `kernel::init()`; a tick would otherwise reorder them. **Heap-allocating tests must go in an integration
   binary, not the lib unit-test binary**: the `memory.rs` frame-allocator tests corrupt the lib
   binary's heap for any test that runs after them (design-review item 15).
@@ -263,10 +297,13 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     reaped to the heap baseline.
   - `input_buffer.rs` — full init; #52: FIFO order (also across wraparound), an empty or drained
     buffer reads nothing, a full one drops the newest byte and keeps the rest, a multi-byte key
-    is never split, and `push_key`'s key-to-byte mapping.
+    is never split, and `push_key`'s key-to-byte mapping; #61: Ctrl chords through
+    `push_scancode` (set 1 scancodes, the real decoder) become `0x03`/`0x04`/BS/`\n`.
   - `console.rs` — full init, preemption off; #54: the console cursor after text, newline,
     backspace, the rub-out sequence, backspace at column 0 and across a wrapped line, and after
-    a Ring 3 `SYS_WRITE`.
+    a Ring 3 `SYS_WRITE`; #65: a newline and a wrap on the last row scroll by one line (row
+    fingerprints move up, bottom row blank, cursor stays on the last row), then it calls
+    `framebuffer::clear()` so name-ordered tests after it still have rows below them.
   - `syscall_read.rs` — full init, preemption off; #53: kernel, non-canonical, read-only-code,
     past-the-stack and wrapping buffers return `BadAddress` with input waiting and consume none
     of it (the good reads then get all of it, in order), short reads, `len == 0`, and a read
@@ -275,6 +312,23 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `input::inject` (some pre-buffered, some while the shell is blocked) against the embedded
     shell; the write-tap transcript matches exactly (echo, rub-out, unknown command, `help`),
     `exit 7` is recorded, `user_faults()` unchanged, stack reaped to the heap baseline.
+  - `user_exceptions.rs` — full init, preemption on; #64: Ring 3 `#DE`, `#UD`, `#DB` (`popfq`
+    with TF) each kill only their task, checked through `last_user_fault()`, while a
+    never-yielding kernel worker keeps advancing; a non-canonical stack push is accepted as
+    `#SS` (hardware) or `#GP` (QEMU TCG); `int 2` (NMI) and `int 39` (spurious IRQ7) return and
+    count; heap back to baseline.
+  - `kernel_invalid_opcode.rs` — harness = false, full init; a Ring 0 `ud2` must reach the
+    panic handler with exactly `"EXCEPTION: INVALID OPCODE in kernel mode"`, from the handler.
+  - `shell_restart.rs` — full init, preemption off; #62: `Supervisor::run_once` with planned
+    programs (the shell, raw fault / panic-exit / clean-exit / slow-fault programs): exit codes
+    reported across cycles with heap *and* `memory::frames_in_use()` unchanged, type-ahead
+    dropped, a fault followed by a working prompt, the crash-loop guard tripping after three and
+    resetting after a clean exit or a crash past the grace period.
+  - `shell_malformed_input.rs` — full init, preemption off; the W7 deliverable (#63): control
+    bytes, non-ASCII/invalid UTF-8, a 200-character line, 16/17 arguments, near-miss names,
+    blank lines, Ctrl-C (also on an overlong line), erasing an overflow, refused `exit` codes and
+    a >256-byte flood (`dropped()` counts the excess, a multi-byte key whole), then `echo ok`;
+    the transcript matches exactly, `user_faults()` unchanged, Ctrl-D exits 0, stack reaped.
   - `preemption.rs` — full init, preemption on; the W2 deliverable proof: CPU-bound
     never-yielding tasks hit exact totals within a tick budget, all GPRs survive preemption, heap
     churn, fresh-task IF, preemption-off never switches, and cooperative + preempted tasks mixed.
@@ -292,14 +346,19 @@ Layer 5 W3 24–29 (single shared user image, `spawn_user` vs. a live user task,
 CPL 0 `#PF` halts, DS/ES left as user data [27, addressed for syscalls], `USER_FAULTS` vs.
 `sys_exit` [28, addressed]), and W4 30–34 (single-CPU syscall slots, `with_user_bytes` holding
 `MAPPER`/reading in place, no test for the non-canonical-`sysret` kill, no per-process exit
-status or fd, and missing exception handlers that let Ring 3 escalate to a `#DF` panic), and W5 35–37 (fixed
+status or fd, and missing exception handlers that let Ring 3 escalate to a `#DF` panic, addressed in W7), and W5 35–37 (fixed
 user stack outside the ELF with no argv/auxv, the shared `LOADED`/`ENTRY` single-image globals,
 hand-copied `USER_ELF_BASE`/syscall numbers between `user/` and the kernel), and W6 38–43
 (`SYS_READ` polls instead of sleeping on a wait queue, one global input buffer with no owner,
 EOF or control keys, console limits [no scroll, backspace stops at column 0, ASCII-only editor],
 the shell can't run programs and its respawn policy lives in `kernel_main`, `SYS_WRITE` blits
-glyphs with `MAPPER` held and IF=0, and the real IRQ1/scancode path has no automated test). Item 6's
-heap-in-ISR hazard and item 9 (`#GP` handler) are addressed. Unlike the spec above, this file is untracked (`/docs` is gitignored), so
+glyphs with `MAPPER` held and IF=0, and the real IRQ1/scancode path has no automated test), and W7
+44–48 (exception handlers no QEMU test can reach [`#SS`/`#AC` under TCG], the supervisor's
+counter-based classification and its guard ignoring quick clean exits, an overlong line's unseen
+bytes, the full-framebuffer scroll under IF=0, NMI only counted and `#MC` panicking through a lock).
+Item 6's heap-in-ISR hazard, item 9 (`#GP` handler) and item 34 (every exception vector) are
+addressed; W7 also addressed parts of 30 (NMI/`#MC` IST), 39 (control keys, type-ahead across
+restarts), 40 (scrolling), 41 (lifecycle in `supervisor.rs`) and 43 (decoder tested). Unlike the spec above, this file is untracked (`/docs` is gitignored), so
 it's a local reference only and won't exist on a fresh clone.
 
 ## Conventions
@@ -310,12 +369,14 @@ it's a local reference only and won't exist on a fresh clone.
   typical defaults elsewhere, since it's a learning-focused capstone — don't strip comments down
   to nothing.
 - Shared/static state uses `lazy_static!` + `spin::Mutex`/`conquer_once::spin::OnceCell`, not bare
-  `static mut`. Other sanctioned forms: atomics (`TICKS`, `ISR_DEPTH`, `PREEMPTION`, `USER_FAULTS`, and
+  `static mut`. Other sanctioned forms: atomics (`TICKS`, `ISR_DEPTH`, `PREEMPTION`, `USER_FAULTS`,
+  `LAST_USER_FAULT`, `NMIS`, `SPURIOUS_IRQS`, and
   `syscall.rs`'s `KERNEL_STACK`/`USER_RSP`, which the entry stub reads/writes as plain `u64`s via
   `sym`, plus `USER_EXITS`/`LAST_EXIT_CODE`, `user.rs`'s `ENTRY` and `input.rs`'s `DROPPED`), a const-initialized `spin::Mutex` where no lazy init is needed (`PICS`, `input.rs`'s `INPUT`), `gdt.rs`'s `Tss(UnsafeCell<..>)` wrapper (the CPU reads the TSS directly; written only with IF=0), the
   `#[global_allocator]` `GuardedHeap` (its `LockedHeap` has its own internal lock), and test-local `lazy_static!` IDTs in integration tests. The one `static mut` exception,
-  `gdt.rs`'s IST guard stack, is accessed only via `&raw const`/`&raw mut`, never a reference —
-  see `kernel-safety-reviewer` for the full rule.
+  `gdt.rs`'s IST stacks (one per `new_ist_stack!` expansion: `#DF`, NMI, `#MC`), is accessed
+  only via `&raw const`/`&raw mut`, never a reference — see `kernel-safety-reviewer` for the full
+  rule.
 
 ## Current phase
 
@@ -326,7 +387,7 @@ finished tutorial layers.
   framebuffer + serial output, GDT/IDT + CPU exceptions, hardware interrupts
   (PIC/keyboard/timer), physical memory manager, paging/virtual memory, kernel heap allocator.
 - **Layer 4+ (current focus):** process control blocks, context switching, scheduling,
-  Ring 3 / privilege separation, syscalls, shell (W6: a minimal one exists, see "Shell and
+  Ring 3 / privilege separation, syscalls, shell (W6 built it, W7 hardened it; see "Shell and
   keyboard input" above).
 
 Completion status is tracked on the project board (below) and in the burndown sheet and proposal

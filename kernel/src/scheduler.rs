@@ -374,6 +374,15 @@ pub fn current_id() -> TaskId {
     with_scheduler(|s| s.current.id())
 }
 
+/// Whether task `id` can still run: it is the current task or queued. A
+/// task that has exited, or been killed, is not alive even while its stack
+/// waits in `finished` for `reap`. Lets a caller wait for one particular task
+/// to end (`supervisor`), where `ready_count() == 0` only says that every
+/// other task has.
+pub fn is_alive(id: TaskId) -> bool {
+    with_scheduler(|s| s.current.id() == id || s.ready.iter().any(|task| task.id() == id))
+}
+
 /// Frees stacks of finished tasks. Runs on the resumed task, so `rsp` is
 /// guaranteed to be off the stacks being freed.
 ///

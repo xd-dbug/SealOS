@@ -1,0 +1,82 @@
+//! #63: what the shell's commands mean, tested on the host: built-in lookup
+//! (`find_builtin`) and the `exit` argument rules (`exit_code`). Included
+//! from the user crate with `#[path]`, as `shell_line.rs` does `line.rs`.
+
+#[path = "../user/src/commands.rs"]
+#[allow(dead_code)]
+mod commands;
+
+use commands::{BUILTINS, Builtin, ExitArgError, exit_code, find_builtin};
+
+#[test]
+fn every_listed_builtin_is_found_under_its_own_name() {
+    for info in BUILTINS {
+        assert_eq!(find_builtin(info.name), Some(info.builtin), "{}", info.name);
+    }
+    assert_eq!(find_builtin("help"), Some(Builtin::Help));
+    assert_eq!(find_builtin("exit"), Some(Builtin::Exit));
+}
+
+#[test]
+fn builtin_names_are_unique() {
+    for (i, a) in BUILTINS.iter().enumerate() {
+        for b in &BUILTINS[i + 1..] {
+            assert_ne!(a.name, b.name);
+            assert_ne!(a.builtin, b.builtin);
+        }
+    }
+}
+
+/// Exact and case-sensitive: near misses are unknown commands.
+#[test]
+fn near_miss_names_are_unknown() {
+    for name in ["hel", "helpx", "HELP", "Help", "ech", "echo2", "exit0", "EXIT", "", "uptime!"] {
+        assert_eq!(find_builtin(name), None, "{name:?} matched a builtin");
+    }
+}
+
+#[test]
+fn exit_with_no_argument_is_code_zero() {
+    assert_eq!(exit_code(&[]), Ok(0));
+}
+
+#[test]
+fn exit_takes_plain_decimal_digits() {
+    assert_eq!(exit_code(&["0"]), Ok(0));
+    assert_eq!(exit_code(&["7"]), Ok(7));
+    assert_eq!(exit_code(&["007"]), Ok(7), "leading zeros are still decimal");
+    assert_eq!(exit_code(&["101"]), Ok(101));
+}
+
+#[test]
+fn exit_takes_the_whole_u64_range() {
+    assert_eq!(exit_code(&["18446744073709551615"]), Ok(u64::MAX));
+}
+
+#[test]
+fn one_past_u64_max_is_too_large() {
+    assert_eq!(exit_code(&["18446744073709551616"]), Err(ExitArgError::TooLarge));
+    assert_eq!(exit_code(&["99999999999999999999999999"]), Err(ExitArgError::TooLarge));
+}
+
+/// Signs are refused, `+5` included, although Rust's own parser accepts it.
+#[test]
+fn signed_codes_are_refused() {
+    assert_eq!(exit_code(&["-1"]), Err(ExitArgError::Signed));
+    assert_eq!(exit_code(&["+5"]), Err(ExitArgError::Signed));
+    assert_eq!(exit_code(&["-0"]), Err(ExitArgError::Signed));
+    assert_eq!("+5".parse::<u64>(), Ok(5), "the case this rule exists for");
+}
+
+#[test]
+fn anything_else_is_not_a_number() {
+    for arg in ["abc", "1.5", "0x10", "1a", "--1", "+-1", "-", "+", "", " 1", "1 ", "١"] {
+        assert_eq!(exit_code(&[arg]), Err(ExitArgError::NotANumber), "{arg:?}");
+    }
+}
+
+#[test]
+fn more_than_one_argument_is_refused() {
+    assert_eq!(exit_code(&["1", "2"]), Err(ExitArgError::TooManyArgs));
+    assert_eq!(exit_code(&["abc", "def"]), Err(ExitArgError::TooManyArgs));
+}

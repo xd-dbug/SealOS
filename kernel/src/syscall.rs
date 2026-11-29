@@ -72,7 +72,8 @@ impl SyscallError {
 ///   interrupt there would push the CPU's frame onto it (Ring 0 -> Ring 0
 ///   takes no stack switch). Also guards the single `USER_RSP` scratch slot.
 /// - TF: single-stepping would raise `#DB` after the first stub instruction,
-///   again on the user's stack. There is no `#DB` handler either.
+///   again on the user's stack, and at CPL 0, where the `#DB` handler treats
+///   it as a kernel bug and panics: a panic any user program could trigger.
 /// - DF: the SysV ABI promises DF=0 at every call, and compiled kernel code
 ///   (`memcpy`/`memset` from `compiler_builtins` use `rep movs`/`rep stos`)
 ///   relies on it without ever executing `cld`.
@@ -180,11 +181,13 @@ const _: () = assert!(core::mem::size_of::<SyscallFrame>() % 16 == 0);
 /// `sysretq` the CPU is at CPL 0 on a user stack, and an interrupt would push
 /// its frame there.
 ///
-/// IF=0 masks maskable interrupts only. NMI, `#MC` and a hardware `#DB` can
-/// still arrive in the two windows that run at CPL 0 on the user's RSP (entry
-/// before `mov rsp`, exit after `pop rsp`), and would push onto that stack.
-/// None has a handler yet (QEMU doesn't inject NMIs); when they get one, it
-/// needs its own IST stack, as `#DF` has.
+/// IF=0 masks maskable interrupts only. NMI and `#MC` can still arrive in the
+/// two windows that run at CPL 0 on the user's RSP (entry before `mov rsp`,
+/// exit after `pop rsp`); their handlers run on their own IST stacks
+/// (`gdt::NMI_IST_INDEX`, `MACHINE_CHECK_IST_INDEX`), so nothing is pushed
+/// onto that stack. A hardware `#DB` could too, but has no IST: nothing in
+/// the kernel programs DR7, so only a debugger poking the VM could raise one
+/// there.
 ///
 /// Must never be reached by a `syscall` from Ring 0: the stub would reset RSP
 /// to the top of the stack that kernel code is already running on.

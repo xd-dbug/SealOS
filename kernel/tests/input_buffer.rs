@@ -5,15 +5,16 @@
 #![reexport_test_harness_main = "test_main"]
 
 //! #52: the keyboard input buffer. Everything goes in through the same push
-//! path the keyboard ISR uses (`push_key`, or `inject` for raw bytes) and
-//! comes out through `input::read`, the call `SYS_READ` makes. No PS/2 device
-//! is involved: headless QEMU sends no keys, so the buffer holds only what
-//! each test puts there.
+//! path the keyboard ISR uses (`push_scancode` for raw PS/2 scancodes,
+//! `push_key` for decoded keys, or `inject` for raw bytes) and comes out
+//! through `input::read`, the call `SYS_READ` makes. No PS/2 device is
+//! involved: headless QEMU sends no keys, so the buffer holds only what each
+//! test puts there.
 
 use bootloader_api::BootInfo;
 use core::panic::PanicInfo;
 use kernel::BOOTLOADER_CONFIG;
-use kernel::input::{self, BACKSPACE, CAPACITY};
+use kernel::input::{self, BACKSPACE, CAPACITY, CTRL_C, CTRL_D};
 use pc_keyboard::{DecodedKey, KeyCode};
 
 fn test_kernel_main(boot_info: &'static mut BootInfo) -> ! {
@@ -188,4 +189,52 @@ fn keys_map_to_terminal_bytes() {
     assert!(!input::push_key(DecodedKey::RawKey(KeyCode::F1)));
     assert_eq!(input::len(), 0);
     assert_eq!(input::dropped(), dropped);
+}
+
+/// #61: control chords reach readers as their control bytes. `push_key` is
+/// checked directly, and then the whole decode path the ISR uses: PS/2 set 1
+/// scancodes through `push_scancode`, i.e. the kernel's own decoder and its
+/// `CONTROL_HANDLING`. With `HandleControl::Ignore` (W6) Ctrl+C decoded as a
+/// plain `c`, which is the bug this pins down.
+#[test_case]
+fn ctrl_chords_become_control_bytes() {
+    // Set 1 make codes; the break code is the make code with bit 7 set.
+    const LEFT_CTRL: u8 = 0x1d;
+    const KEY_C: u8 = 0x2e;
+    const KEY_D: u8 = 0x20;
+    const KEY_H: u8 = 0x23;
+    const KEY_J: u8 = 0x24;
+    const KEY_M: u8 = 0x32;
+    const BREAK: u8 = 0x80;
+    fn tap(key: u8) {
+        input::push_scancode(key);
+        input::push_scancode(key | BREAK);
+    }
+
+    input::clear();
+    let mut out = [0; 16];
+
+    assert!(input::push_key(DecodedKey::Unicode('\u{3}')));
+    assert_eq!(read_all(&mut out), &[CTRL_C]);
+
+    // Holding Ctrl queues nothing by itself.
+    input::push_scancode(LEFT_CTRL);
+    assert_eq!(input::len(), 0, "a bare modifier produced a byte");
+    tap(KEY_C);
+    tap(KEY_D);
+    assert_eq!(read_all(&mut out), &[CTRL_C, CTRL_D]);
+    // The deliberate side effects: Ctrl-H is backspace, Ctrl-J and Ctrl-M
+    // are Enter (Ctrl-M is `\r`, folded into `\n`).
+    tap(KEY_H);
+    tap(KEY_J);
+    tap(KEY_M);
+    assert_eq!(read_all(&mut out), &[BACKSPACE, b'\n', b'\n']);
+    input::push_scancode(LEFT_CTRL | BREAK);
+
+    // Without Ctrl the same keys are letters again (and the decoder's
+    // modifier state is clean for whoever uses it next).
+    tap(KEY_C);
+    tap(KEY_D);
+    assert_eq!(read_all(&mut out), b"cd");
+    assert_eq!(input::len(), 0);
 }
