@@ -1,9 +1,10 @@
+use crate::abi::{TaskInfo, TaskKind, TaskRunState, name_field};
 use crate::context::switch;
 use crate::task::{Task, TaskId, TaskState};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 use x86_64::VirtAddr;
@@ -132,6 +133,12 @@ lazy_static! {
 /// Relaxed: it gates a decision, it doesn't publish other memory.
 static PREEMPTION: AtomicBool = AtomicBool::new(false);
 
+/// Set by `init` once `SCHEDULER` exists, so the timer ISR's per-tick
+/// accounting (`on_tick`) never touches the lazy static first: its
+/// initializer allocates, which an ISR must not. Separate from `PREEMPTION`
+/// because ticks are charged whether or not they preempt.
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 /// Turns timer preemption on or off. On is the default once `kernel::init`
 /// has run; off makes scheduling purely cooperative again (switches happen
 /// only in `yield_now`/`exit`), which tests that assert an exact interleaving
@@ -163,6 +170,7 @@ fn with_scheduler<R>(f: impl FnOnce(&mut Scheduler) -> R) -> R {
 /// a lazy init mid-yield or inside the timer ISR.
 pub fn init() {
     lazy_static::initialize(&SCHEDULER);
+    INITIALIZED.store(true, Ordering::Release);
     set_preemption(true);
 }
 
@@ -177,6 +185,23 @@ pub fn init() {
 /// failed `Box`) does burn the `TaskId`; IDs are only for identification, so
 /// a gap is harmless.
 pub fn spawn(entry: extern "C" fn()) -> Result<TaskId, SpawnError> {
+    spawn_as(entry, TaskKind::Kernel, "kernel")
+}
+
+/// `spawn` with a name for `ps` (a test's workers, say).
+pub fn spawn_named(entry: extern "C" fn(), name: &'static str) -> Result<TaskId, SpawnError> {
+    spawn_as(entry, TaskKind::Kernel, name)
+}
+
+/// `spawn` for any kind of task; `user::spawn_user*` passes `TaskKind::User`
+/// for the tasks it starts, which is what lets `kill` refuse every other.
+/// The identity is set before the task is queued, so no `ps` ever sees a
+/// task without one.
+pub(crate) fn spawn_as(
+    entry: extern "C" fn(),
+    kind: TaskKind,
+    name: &'static str,
+) -> Result<TaskId, SpawnError> {
     // A task that only ever gets preempted (never yields) never reaps, so
     // dead stacks could otherwise sit in `finished`, counted by `is_full`
     // and the heap, and refuse this spawn. `spawn` is mainline, so freeing
@@ -185,7 +210,8 @@ pub fn spawn(entry: extern "C" fn()) -> Result<TaskId, SpawnError> {
     if with_scheduler(|s| s.is_full()) {
         return Err(SpawnError::TooManyTasks);
     }
-    let task = Task::spawn(entry).map_err(|_| SpawnError::OutOfMemory)?;
+    let mut task = Task::spawn(entry).map_err(|_| SpawnError::OutOfMemory)?;
+    task.set_identity(kind, name);
     let id = task.id();
     // Fallible: a failed `Box::new` would abort the kernel.
     let task = Box::try_new(task).map_err(|_| SpawnError::OutOfMemory)?;
@@ -231,6 +257,137 @@ pub fn ready_count() -> usize {
 /// must do the same.
 pub(crate) fn select_next() -> Option<SwitchArgs> {
     with_scheduler(|s| s.rotate(Outgoing::Requeue))
+}
+
+/// The timer ISR's whole use of the scheduler, under one lock: charge the
+/// tick to whoever was running, then, if preemption is on, select the next
+/// task exactly as `select_next` does (same window rules: the ISR's IF=0
+/// covers it through `switch`). `None` before `init`, so an early tick can't
+/// run the allocating lazy initializer.
+pub(crate) fn on_tick() -> Option<SwitchArgs> {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return None;
+    }
+    with_scheduler(|s| {
+        s.current.charge_tick();
+        if preemption_enabled() { s.rotate(Outgoing::Requeue) } else { None }
+    })
+}
+
+/// Live tasks: the caller plus everything queued. Finished tasks waiting to
+/// be reaped aren't counted (unlike `is_full`, which counts them because
+/// their stacks still take heap).
+pub fn task_count() -> usize {
+    with_scheduler(|s| 1 + s.ready.len())
+}
+
+/// Fills `out` with one record per live task, the caller first (as
+/// `Running`) and then the queue in the order it will run, and returns how
+/// many it wrote. Finished tasks are left out, like `is_alive` leaves them
+/// out: nothing of theirs will run again.
+///
+/// The records are built under the scheduler lock into the caller's fixed
+/// array (no allocation, IF=0 only for the copy), so `SYS_TASKS` can copy
+/// them to Ring 3 after the lock is gone: user memory is touched with
+/// `MAPPER` held, and holding both at once would be a lock order nobody
+/// else follows.
+pub fn task_infos(out: &mut [TaskInfo; MAX_TASKS]) -> usize {
+    with_scheduler(|s| {
+        let mut count = 0;
+        for task in core::iter::once(&s.current).chain(s.ready.iter()) {
+            let state = if count == 0 { TaskRunState::Running } else { TaskRunState::Ready };
+            out[count] = TaskInfo {
+                id: task.id().as_u64(),
+                kind: task.kind().as_raw(),
+                state: state.as_raw(),
+                ticks: task.ticks(),
+                name: name_field(task.name()),
+            };
+            count += 1;
+        }
+        count
+    })
+}
+
+/// Why `kill` refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillError {
+    /// No live task has that id (never existed, or already ended).
+    NoSuchTask,
+    /// The task runs kernel code only. Such a task has no safe point to end
+    /// at (see `kill`) and the kernel depends on it: the idle task is the
+    /// scheduler's fallback when nothing else is ready.
+    KernelTask,
+}
+
+/// Asks user task `id` to end. Returns at once: the task is only marked,
+/// and ends itself the next time it reaches a safe point, which may be
+/// after the caller has moved on (or, for a task killing itself from a
+/// syscall, before the syscall returns). Asking twice is harmless.
+///
+/// Why not just pull it out of the queue: a queued task can have been
+/// preempted anywhere, including inside a syscall holding `MAPPER` (taken
+/// with interrupts on by `user::with_user_bytes`). Retiring it there would
+/// leave that lock held for good and the next syscall to touch user memory
+/// would spin forever. So it ends only where it holds nothing:
+/// - on its way back to Ring 3 from a syscall (`syscall_handler`), after the
+///   handler has dropped everything it took. A task blocked in `SYS_READ`'s
+///   yield loop gives up waiting to get there (`kill_requested`);
+/// - in the timer ISR, when the tick interrupted it in Ring 3, where the
+///   kernel holds nothing on its behalf at all;
+/// - before it first enters Ring 3 (`user::user_task_entry`), if it was
+///   killed before ever running.
+///
+/// Kernel tasks have none of those points, so only user tasks can be killed.
+/// Takes the raw id because it arrives from Ring 3 as a number.
+pub fn kill(id: u64) -> Result<(), KillError> {
+    with_scheduler(|s| {
+        let task = if s.current.id().as_u64() == id {
+            &mut s.current
+        } else {
+            s.ready.iter_mut().find(|task| task.id().as_u64() == id).ok_or(KillError::NoSuchTask)?
+        };
+        if task.kind() != TaskKind::User {
+            return Err(KillError::KernelTask);
+        }
+        task.request_kill();
+        Ok(())
+    })
+}
+
+/// Whether the running task has been asked to end. For `SYS_READ`'s wait
+/// loop, which must stop waiting for a key that may never come, and for the
+/// timer ISR's Ring 3 safe point.
+pub fn kill_requested() -> bool {
+    with_scheduler(|s| s.current.kill_requested())
+}
+
+static USER_KILLS: AtomicU64 = AtomicU64::new(0);
+
+/// User tasks ended by `kill` since boot, counted when they actually end
+/// (not when asked). Separate from `syscall::user_exits` and
+/// `interrupts::user_faults`, so `supervisor` can tell the three endings
+/// apart. Relaxed, like those.
+pub fn user_kills() -> u64 {
+    USER_KILLS.load(Ordering::Relaxed)
+}
+
+/// Counts and reports a kill taking effect. Atomic and lock-free apart from
+/// the serial port, which the timer ISR's safe point may also use: the
+/// serial lock is only taken under `without_interrupts`.
+pub(crate) fn note_kill() {
+    USER_KILLS.fetch_add(1, Ordering::Relaxed);
+    crate::serial_println!("User task {:?} killed", current_id());
+}
+
+/// The mainline safe point: ends the running task if it has been asked to,
+/// otherwise returns. Callers must hold no lock and own nothing that needs
+/// dropping, since `exit` abandons the stack (see `exit`).
+pub fn exit_if_killed() {
+    if kill_requested() {
+        note_kill();
+        exit();
+    }
 }
 
 /// Moves the caller to the back of the queue and runs the front task. Returns
@@ -320,8 +477,10 @@ pub fn exit() -> ! {
     unreachable!("a finished task was switched back into");
 }
 
-/// The `exit` for exception handlers: ends the faulting task and switches to
-/// the next. Same shape as `exit` (rotate with `Retire`, drop the lock, then
+/// The `exit` for interrupt handlers: ends the running task and switches to
+/// the next. Two callers: the exception handlers' `kill_user_task` (a Ring 3
+/// fault) and the timer ISR's `kill` safe point (a pending kill on a task the
+/// tick interrupted in Ring 3). Same shape as `exit` (rotate with `Retire`, drop the lock, then
 /// switch), but the hand-off goes through `switch_from_isr` so `ISR_DEPTH`
 /// stays per-task.
 ///
@@ -337,15 +496,18 @@ pub fn exit() -> ! {
 /// only touched the counter, which the swap already accounted for.
 ///
 /// Frees nothing: the dead task's stack goes to `finished` and is reaped by
-/// mainline code (`reap`), since an ISR must not touch the heap. No EOI is
-/// needed: exceptions don't go through the PIC.
+/// mainline code (`reap`), since an ISR must not touch the heap. EOI is the
+/// caller's job and must already be done: exceptions need none (they don't
+/// go through the PIC), but the timer ISR has to send it before calling this,
+/// or IRQ0 stays in service and no tick ever arrives again.
 ///
 /// Callable only for a task with its own heap stack (not the boot task, which
 /// the scheduler needs as its fallback); callers check `current_stack_top`.
 ///
 /// # Safety
-/// Must be called from an exception handler on the faulting task's own
-/// kernel stack, holding no locks, whose task will never be resumed.
+/// Must be called from an interrupt or exception handler on the ending
+/// task's own kernel stack, holding no locks, with the EOI already sent if it
+/// is a hardware IRQ, and the task must never be resumed.
 pub(crate) unsafe fn exit_from_isr() -> ! {
     debug_assert!(
         crate::interrupts::in_interrupt(),

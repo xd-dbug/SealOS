@@ -18,6 +18,12 @@ pub fn frames_in_use() -> Option<usize> {
     FRAME_ALLOCATOR.get().map(|allocator| allocator.lock().in_use())
 }
 
+/// Every frame the allocator could ever hand out (all `Usable` memory), for
+/// `SYS_SYSINFO`. `None` before `kernel::init`.
+pub fn frames_total() -> Option<usize> {
+    FRAME_ALLOCATOR.get().map(|allocator| allocator.lock().total())
+}
+
 /// Global handle to the virtual memory mapper, set up once by `kernel::init()`
 /// right after `FRAME_ALLOCATOR` — creating a mapping needs frames to back
 /// the page tables it walks or extends, so the two globals are natural
@@ -48,6 +54,9 @@ pub struct BootInfoFrameAllocator {
     /// decides anything by it); exists so tests can show that repeatedly
     /// loading and replacing a user image doesn't leak frames.
     in_use: usize,
+    /// Frames `usable_frames` yields, counted once at `init`; the memory map
+    /// never changes after boot.
+    total: usize,
 }
 
 impl BootInfoFrameAllocator {
@@ -64,18 +73,41 @@ impl BootInfoFrameAllocator {
         // the `bootloader` crate sets up in practice, but not enforced by
         // its API, so check it here instead of failing silently on UB.
         debug_assert!(physical_memory_offset.is_aligned(8u64));
-        BootInfoFrameAllocator {
+        let mut allocator = BootInfoFrameAllocator {
             memory_map,
             physical_memory_offset,
             next: 0,
             free_list_head: None,
             in_use: 0,
-        }
+            total: 0,
+        };
+        allocator.total = allocator.count_usable_frames();
+        allocator
+    }
+
+    /// The length of `usable_frames`, by arithmetic per region rather than
+    /// by walking tens of thousands of frames at boot. Same rounding: the
+    /// start goes up to a frame boundary and a partial last frame counts,
+    /// because `usable_frames` steps from the aligned start to the end.
+    fn count_usable_frames(&self) -> usize {
+        self.memory_map
+            .iter()
+            .filter(|region| region.kind == MemoryRegionKind::Usable)
+            .map(|region| {
+                let aligned_start = region.start.next_multiple_of(Size4KiB::SIZE);
+                region.end.saturating_sub(aligned_start).div_ceil(Size4KiB::SIZE) as usize
+            })
+            .sum()
     }
 
     /// Frames allocated through this allocator and not yet freed.
     pub fn in_use(&self) -> usize {
         self.in_use
+    }
+
+    /// Frames this allocator manages in all, handed out or not.
+    pub fn total(&self) -> usize {
+        self.total
     }
 
     /// Every 4 KiB-aligned frame inside the map's `Usable` regions, in
@@ -248,6 +280,17 @@ fn test_allocate_frames_distinct_and_aligned() {
             frame
         );
     }
+}
+
+/// `total` is computed by arithmetic, `usable_frames` by stepping; they must
+/// agree, or `SYS_SYSINFO` reports memory the allocator would never hand
+/// out (or hides some it would). Walks every usable frame once, which is
+/// fine in a test.
+#[test_case]
+fn test_total_matches_usable_frames() {
+    let allocator = FRAME_ALLOCATOR.get().expect("FRAME_ALLOCATOR not initialized").lock();
+    assert!(allocator.total() > 0);
+    assert_eq!(allocator.total(), allocator.usable_frames().count());
 }
 
 #[test_case]

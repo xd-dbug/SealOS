@@ -1,3 +1,4 @@
+use crate::abi::TaskKind;
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
@@ -34,6 +35,13 @@ impl TaskId {
         // claimed. `Relaxed` suffices: only uniqueness matters, the counter
         // doesn't publish any other memory. A `u64` never realistically wraps.
         TaskId(NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The number Ring 3 sees (`SYS_TASKS`) and names a task by (`SYS_KILL`).
+    /// There is deliberately no way back from a number to a `TaskId`: a
+    /// number from Ring 3 is only ever compared against live tasks' ids.
+    pub fn as_u64(self) -> u64 {
+        self.0
     }
 }
 
@@ -78,6 +86,16 @@ pub struct Task {
     /// allocator. `Some` for spawned tasks (`Task::with_stack`/`Task::spawn`).
     stack: Option<Box<[u8; STACK_SIZE]>>,
     state: TaskState,
+    /// For `ps`, and for `kill`'s rule that only user tasks can be killed.
+    kind: TaskKind,
+    /// Chosen by whoever spawned it; an ELF file has no name of its own.
+    name: &'static str,
+    /// Timer ticks this task was `current` for. Only the timer ISR adds to
+    /// it, under the scheduler lock it already takes, so a plain `u64`.
+    ticks: u64,
+    /// Set by `scheduler::kill`; the task ends itself at its next safe point
+    /// (see `scheduler::kill` for which points those are and why).
+    kill_requested: bool,
 }
 
 impl Task {
@@ -94,6 +112,12 @@ impl Task {
             stack: None,
             // Already executing.
             state: TaskState::Running,
+            kind: TaskKind::Kernel,
+            // `kernel_main` ends as the idle task (`hlt` between yields), and
+            // that is what a `ps` from the shell sees it doing.
+            name: "idle",
+            ticks: 0,
+            kill_requested: false,
         }
     }
 
@@ -133,6 +157,10 @@ impl Task {
             saved_rsp: VirtAddr::new(0),
             stack: Some(stack),
             state: TaskState::Ready,
+            kind: TaskKind::Kernel,
+            name: "kernel",
+            ticks: 0,
+            kill_requested: false,
         })
     }
 
@@ -162,6 +190,41 @@ impl Task {
     /// Plain setter: the scheduler, not `Task`, owns the legal transitions.
     pub fn set_state(&mut self, state: TaskState) {
         self.state = state;
+    }
+
+    pub fn kind(&self) -> TaskKind {
+        self.kind
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Set once, by the scheduler, before the task is queued (`spawn_as`).
+    pub(crate) fn set_identity(&mut self, kind: TaskKind, name: &'static str) {
+        self.kind = kind;
+        self.name = name;
+    }
+
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// One more timer tick spent running this task. Saturating: a `u64` of
+    /// 10 ms ticks won't fill in practice, but wrapping to 0 would make `ps`
+    /// lie where saturating merely stops.
+    pub(crate) fn charge_tick(&mut self) {
+        self.ticks = self.ticks.saturating_add(1);
+    }
+
+    pub fn kill_requested(&self) -> bool {
+        self.kill_requested
+    }
+
+    /// Only marks: nothing about the task changes until it reaches a safe
+    /// point and ends itself.
+    pub(crate) fn request_kill(&mut self) {
+        self.kill_requested = true;
     }
 
     /// The value to pass to `switch` as `new_rsp`.

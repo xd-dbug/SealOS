@@ -18,7 +18,8 @@ A hobby x86_64 kernel written in Rust, built as pre-capstone / capstone (PRO390)
 - User ELF programs (Layer 5, Week 5): a separate `user/` crate (own target spec and linker script, static non-PIE `ET_EXEC` with R-X / R-- / RW- segments) is built by `kernel/build.rs` and embedded with `include_bytes!`; `kernel/src/elf.rs` validates it as untrusted input (allocation-free, one error per check, W^X enforced) and `user::spawn_user_elf` maps its segments with per-segment permissions and runs it from `e_entry`
 - A shell (Layer 6, Week 6): the keyboard ISR queues decoded keys in a fixed, allocation-free buffer instead of printing them; `read(ptr, len)` hands them to Ring 3 (blocking while none are waiting, and refusing any buffer the program itself couldn't write); `write` now also draws on the framebuffer console, which understands backspace. `cargo run` boots into `user/src/bin/shell.rs`: a `seal> ` prompt, line editing with backspace, and the built-ins `help`, `echo`, `uptime` and `exit [code]`
 - Shell hardening (Layer 6, Week 7): an overlong line is refused instead of running the part that fit; Ctrl-C cancels a line and Ctrl-D at an empty prompt exits (the keyboard now delivers Ctrl+letter as control bytes); `exit` refuses signed, oversized and non-numeric codes; the console scrolls instead of clearing; and `kernel/src/supervisor.rs` restarts the shell after any exit or fault, drops type-ahead meant for the old one, and gives up only after three crashes in a row on startup
-- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`, `user_exceptions`, `kernel_invalid_opcode`, `shell_restart`, `shell_malformed_input`) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device
+- Stretch commands (buffer week): `fetch` (a neofetch-style report: kernel, uptime, CPU, memory, heap, screen, tasks, beside an ASCII seal), `ps` (every live task with its kind, state, CPU ticks and name) and `kill <id>`. Three new syscalls back them: `sysinfo` and `tasks` copy fixed-layout records (defined once in `user/src/abi.rs` and compiled by both the kernel and user programs) into a validated user buffer, and `kill` marks a user task, which then ends itself at a safe point (the return from a syscall, or a timer tick in Ring 3) so it never dies holding a kernel lock. Kernel tasks can't be killed, and when the shell kills itself the supervisor starts a new one
+- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`, `user_exceptions`, `kernel_invalid_opcode`, `shell_restart`, `shell_malformed_input`, `syscall_sysinfo`, `syscall_tasks`, `task_kill`, `shell_stretch_session`) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device
 - `cargo run` and `cargo test` both work end-to-end, cross-compiling the kernel and launching QEMU automatically
 
 **Not implemented yet:**
@@ -132,9 +133,10 @@ Three independent Cargo projects live in this repo:
         ├── context.rs    # naked context switch, new-task trampoline
         ├── scheduler.rs  # round-robin run queue, spawn/yield/exit, timer preemption hook, per-task RSP0
         ├── user.rs       # Ring 3 image mapping (raw + ELF), spawn_user/spawn_user_elf/enter_user, user-pointer checks
-        ├── syscall.rs    # syscall/sysret entry stub, the syscall ABI, write/exit/yield/read/uptime
+        ├── syscall.rs    # syscall/sysret entry stub, the syscall ABI, write/exit/yield/read/uptime/sysinfo/tasks/kill
         ├── input.rs      # keyboard decoder + fixed input buffer: the ISR pushes, SYS_READ pops
         ├── supervisor.rs # keeps the shell running: restart policy, crash-loop guard
+        ├── sysinfo.rs    # the snapshot SYS_SYSINFO copies out
         ├── elf.rs        # allocation-free ELF64 validation
         └── programs.rs   # user programs embedded with include_bytes!
 └── user/                # "seal_user" — Ring 3 programs, built by kernel/build.rs
@@ -142,8 +144,10 @@ Three independent Cargo projects live in this repo:
     ├── linker.ld        # static ET_EXEC at 0x80_0040_0000, one PT_LOAD per permission set
     └── src/
         ├── lib.rs       # syscall wrappers, print!, panic handler, entry! (_start)
+        ├── abi.rs       # SysInfo/TaskInfo records, shared with the kernel (which includes this file)
         ├── line.rs      # the shell's line editor and parser (no syscalls; host-tested)
-        ├── commands.rs  # built-in lookup and `exit`'s argument rules (no syscalls; host-tested)
+        ├── commands.rs  # built-in lookup, `exit`'s and `kill`'s argument rules (no syscalls; host-tested)
+        ├── report.rs    # what fetch and ps print (no syscalls; host-tested)
         ├── bin/hello.rs # the W5 proof program
         └── bin/shell.rs # the shell: prompt, built-ins
 ```
@@ -212,8 +216,12 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `user_exceptions.rs` — Ring 3 `#DE`, `#UD`, `#DB` and a non-canonical stack push each kill only their task, through the right handler, while a kernel task keeps running
   - `kernel_invalid_opcode.rs` — the same kind of exception from Ring 0 still panics
   - `shell_restart.rs` — the supervisor restarts the shell after exits and faults without leaking heap or frames, drops type-ahead, and stops after three quick crashes in a row
+  - `syscall_sysinfo.rs` — `sysinfo` reports exactly the kernel's own heap, frame, screen and task numbers, and rejects bad pointers and wrong lengths without writing anything
+  - `syscall_tasks.rs` — `tasks` lists every live task with the right id, kind, state and name (the caller first), counts what didn't fit a short buffer, rejects bad buffers; ticks are charged to whichever task was running
+  - `task_kill.rs` — a killed Ring 3 spinner ends at a tick, a task blocked in `read` ends without a key, a task looping in a syscall ends with no lock held (five times, nothing leaked); kernel tasks can't be killed, from the kernel or Ring 3; a program killing itself never returns
+  - `shell_stretch_session.rs` — the stretch deliverable: `help`, `fetch`, `ps` and refused `kill`s typed into the supervised shell, checked against the kernel's own values, then the shell kills itself, the supervisor reports a kill, nothing leaked, and a new shell comes back to a prompt
   - `shell_malformed_input.rs` — the W7 deliverable: control bytes, invalid UTF-8, a 200-character line, 17 arguments, near-miss names, Ctrl-C, bad `exit` codes and a flood bigger than the input buffer, after which `echo ok` prints `ok`, the transcript matches exactly, nothing faulted, and Ctrl-D exits cleanly
-- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit` code rules (`user/src/commands.rs`)
+- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`)
 
 A test binary reports success or failure by writing an exit code to QEMU's `isa-debug-exit` I/O port; `runner` reads QEMU's process exit code and translates it back into something `cargo test` understands.
 

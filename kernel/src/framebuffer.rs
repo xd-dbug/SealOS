@@ -231,6 +231,19 @@ pub fn columns() -> Option<usize> {
     WRITER.get().map(|writer| without_interrupts(|| writer.lock().info.width / CHAR_WIDTH))
 }
 
+/// The framebuffer's size in pixels, `(width, height)`, for `SYS_SYSINFO`;
+/// `None` before `init`.
+pub fn resolution() -> Option<(usize, usize)> {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    WRITER.get().map(|writer| {
+        without_interrupts(|| {
+            let writer = writer.lock();
+            (writer.info.width, writer.info.height)
+        })
+    })
+}
+
 /// Text rows on the screen, for the same tests; `None` before `init`.
 pub fn rows() -> Option<usize> {
     use x86_64::instructions::interrupts::without_interrupts;

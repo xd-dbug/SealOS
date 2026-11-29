@@ -1,12 +1,13 @@
 //! #63: what the shell's commands mean, tested on the host: built-in lookup
-//! (`find_builtin`) and the `exit` argument rules (`exit_code`). Included
+//! (`find_builtin`) and the `exit` argument rules (`exit_code`); since the
+//! stretch commands (#68-#70), also `kill`'s (`kill_target`). Included
 //! from the user crate with `#[path]`, as `shell_line.rs` does `line.rs`.
 
 #[path = "../user/src/commands.rs"]
 #[allow(dead_code)]
 mod commands;
 
-use commands::{BUILTINS, Builtin, ExitArgError, exit_code, find_builtin};
+use commands::{BUILTINS, Builtin, ExitArgError, KillArgError, exit_code, find_builtin, kill_target};
 
 #[test]
 fn every_listed_builtin_is_found_under_its_own_name() {
@@ -15,6 +16,19 @@ fn every_listed_builtin_is_found_under_its_own_name() {
     }
     assert_eq!(find_builtin("help"), Some(Builtin::Help));
     assert_eq!(find_builtin("exit"), Some(Builtin::Exit));
+    assert_eq!(find_builtin("fetch"), Some(Builtin::Fetch));
+    assert_eq!(find_builtin("ps"), Some(Builtin::Ps));
+    assert_eq!(find_builtin("kill"), Some(Builtin::Kill));
+}
+
+/// `help` prints `usage` in a 12-column field; a longer one would push its
+/// description out of line with the others.
+#[test]
+fn every_usage_fits_the_help_column() {
+    for info in BUILTINS {
+        assert!(info.usage.len() < 12, "{:?} is too wide for help", info.usage);
+        assert!(info.usage.starts_with(info.name), "{:?} doesn't start with its name", info.usage);
+    }
 }
 
 #[test]
@@ -30,7 +44,10 @@ fn builtin_names_are_unique() {
 /// Exact and case-sensitive: near misses are unknown commands.
 #[test]
 fn near_miss_names_are_unknown() {
-    for name in ["hel", "helpx", "HELP", "Help", "ech", "echo2", "exit0", "EXIT", "", "uptime!"] {
+    for name in [
+        "hel", "helpx", "HELP", "Help", "ech", "echo2", "exit0", "EXIT", "", "uptime!", "Fetch", "neofetch", "PS",
+        "pss", "kil", "killall",
+    ] {
         assert_eq!(find_builtin(name), None, "{name:?} matched a builtin");
     }
 }
@@ -79,4 +96,26 @@ fn anything_else_is_not_a_number() {
 fn more_than_one_argument_is_refused() {
     assert_eq!(exit_code(&["1", "2"]), Err(ExitArgError::TooManyArgs));
     assert_eq!(exit_code(&["abc", "def"]), Err(ExitArgError::TooManyArgs));
+}
+
+#[test]
+fn kill_needs_exactly_one_id() {
+    assert_eq!(kill_target(&[]), Err(KillArgError::Missing));
+    assert_eq!(kill_target(&["1", "2"]), Err(KillArgError::TooManyArgs));
+    assert_eq!(kill_target(&["abc", "def"]), Err(KillArgError::TooManyArgs));
+}
+
+/// The same number rules as `exit`: digits only, the whole `u64` range,
+/// no signs, nothing past `u64::MAX`.
+#[test]
+fn kill_ids_follow_the_exit_number_rules() {
+    assert_eq!(kill_target(&["0"]), Ok(0));
+    assert_eq!(kill_target(&["03"]), Ok(3));
+    assert_eq!(kill_target(&["18446744073709551615"]), Ok(u64::MAX));
+    assert_eq!(kill_target(&["18446744073709551616"]), Err(KillArgError::TooLarge));
+    assert_eq!(kill_target(&["-1"]), Err(KillArgError::Signed));
+    assert_eq!(kill_target(&["+3"]), Err(KillArgError::Signed));
+    for arg in ["abc", "1.5", "0x3", "", "-", "+-3", "shell"] {
+        assert_eq!(kill_target(&[arg]), Err(KillArgError::NotANumber), "{arg:?}");
+    }
 }
