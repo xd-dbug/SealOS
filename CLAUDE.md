@@ -27,8 +27,11 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   page-aligned `PT_LOAD` each for R-X, R--, RW-). `src/lib.rs` is the runtime (syscall wrappers
   mirroring `syscall.rs`'s ABI, `print!`, a panic handler that exits 101, `entry!` for a naked
   `_start`); `src/line.rs` is the shell's syscall-free line editor and parser and `src/commands.rs`
-  its built-in table and `exit` argument rules (W6/W7, both tested on the host); `src/bin/*.rs` are
-  the programs (`hello`, `shell`). `kernel/build.rs` builds it (nested `cargo build
+  its built-in table and `exit`/`kill` argument rules (W6/W7, both tested on the host);
+  `src/abi.rs` holds the `SysInfo`/`TaskInfo` records `SYS_SYSINFO`/`SYS_TASKS` copy out, and the
+  kernel compiles that same file as `kernel::abi` via `#[path]` (so it must stay `core`-only with
+  no `crate::` paths); `src/report.rs` is what `fetch`/`ps` print (syscall-free, host-tested);
+  `src/bin/*.rs` are the programs (`hello`, `shell`). `kernel/build.rs` builds it (nested `cargo build
   --release` with its own `--target-dir user/target`, never the kernel's: the outer cargo holds
   that lock) and `kernel/src/programs.rs` embeds the result with `include_bytes!`.
 
@@ -40,10 +43,12 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   so on a clean checkout run `cargo build` (or `cargo run`) from the repo root first. Each test
   binary boots in its own QEMU instance; results are reported over a virtual serial port and via
   QEMU's `isa-debug-exit` device, translated back into a normal 0/1 process exit code for cargo.
-  `cargo test` from the repo root runs the three host-side tests: `tests/user_elf.rs` (checks the
+  `cargo test` from the repo root runs the four host-side tests: `tests/user_elf.rs` (checks the
   built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
-  editor/parser, `user/src/line.rs` included with `#[path]`) and `tests/shell_commands.rs`
-  (`user/src/commands.rs`, the same way).
+  editor/parser, `user/src/line.rs` included with `#[path]`), `tests/shell_commands.rs`
+  (`user/src/commands.rs`, the same way) and `tests/shell_report.rs` (`user/src/abi.rs` and
+  `user/src/report.rs`; it declares `abi` at its root because `report.rs` reaches it as
+  `crate::abi`).
   For the full exit-code plumbing and how to tell a real test failure apart from a triple fault
   or hang, see the `qemu-test-diagnostician` agent below.
 - Requires a pinned nightly toolchain (`rust-toolchain.toml`: `nightly-2026-07-19`, includes
@@ -96,7 +101,9 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   cooperatively (`yield_now`) or preempted by the IRQ0 tick.
   - `kernel/src/task.rs` — `Task`/`TaskId`/`TaskState`; heap-backed `STACK_SIZE` (10 KiB) stacks
     with a canary at the bottom (no guard page possible on heap memory); fallible
-    `Task::try_with_stack`/`Task::spawn(entry)`.
+    `Task::try_with_stack`/`Task::spawn(entry)`. Since the stretch commands each task also has a
+    `TaskKind` (kernel/user), a name (boot task `idle`, `spawn` → `kernel`, `spawn_named`, user
+    tasks `user` or what `spawn_user_elf_named` was given), a tick count and a kill flag.
   - `kernel/src/context.rs` — naked `switch(old_rsp, new_rsp)` saving only callee-saved registers
     (rbx, rbp, r12–r15) on the outgoing stack; `init_stack` builds a new task's first frame so the
     first `switch` `ret`s into `task_trampoline`: `sti` → `task_started` (`reap`) → `entry` → a
@@ -120,8 +127,9 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   ISR-driven task switch goes through `interrupts::switch_from_isr` (swap to 0 → `switch` →
   restore), never a plain `switch` or an early guard drop. An ISR may take only locks mainline
   holds with IF=0 (`SCHEDULER`, `input.rs`'s `INPUT` and `KEYBOARD` decoder, the framebuffer
-  `WRITER` for the exception handlers that print, and `PICS`, so any mainline `PICS.lock()` after
-  `sti` needs `without_interrupts`), and sends EOI before switching. **NMI ignores IF, so its
+  `WRITER` for the exception handlers that print, the serial port's lock for the timer ISR's
+  kill report, and `PICS`, so any mainline `PICS.lock()` after `sti` needs
+  `without_interrupts`), and sends EOI before switching. **NMI ignores IF, so its
   handler takes no lock at all** (it only bumps `nmi_count()`).
 - **Exceptions (W7, #64)**: every vector the `x86_64` crate lets us set has a handler; the
   per-vector policy is a table above `user_fault_handler!` in `interrupts.rs`. "Contain": from
@@ -154,7 +162,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
 - **Syscalls (Layer 5 W4)**: `kernel/src/syscall.rs` holds the ABI table (number in `rax`, args
   `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9`, result in `rax`, errors as negated `SyscallError`, only
   `rcx`/`r11` clobbered; `SYS_WRITE` 1, `SYS_EXIT` 2, `SYS_YIELD` 3, `SYS_READ` 4, `SYS_UPTIME` 5,
-  0 reserved).
+  `SYS_SYSINFO` 6, `SYS_TASKS` 7, `SYS_KILL` 8, 0 reserved; errors `NoSuchSyscall` 1,
+  `BadAddress` 2, `InvalidArgument` 3, `NoSuchTask` 4, `PermissionDenied` 5).
   - `syscall_entry` (naked, LSTAR) runs with SFMASK's IF/TF/DF/AC/NT cleared, parks the user RSP
     in a global slot, loads `KERNEL_STACK` (mirrored from RSP0 by `rotate` via
     `syscall::set_kernel_stack`), pushes a `SyscallFrame`, reloads kernel DS/ES, `sti`, calls
@@ -203,8 +212,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `init` and the test hook `framebuffer::clear()`. Test hooks: `cursor()`/`columns()`/`rows()`
     (character cells), `row_fingerprint(row)` (FNV-1a of a text row's pixels), `row_is_blank`.
   - `user/src/bin/shell.rs` (embedded as `programs::SHELL`) — prompt `seal> `, reads through
-    `SYS_READ`, echoes what the line editor accepts, built-ins `help`, `echo`, `uptime`, `exit
-    [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
+    `SYS_READ`, echoes what the line editor accepts, built-ins `help`, `echo`, `uptime`, `fetch`,
+    `ps`, `kill <id>`, `exit [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
     names print `<name>: command not found`. The editor (`user/src/line.rs`) is ASCII-only with
     a fixed 100-byte line and 16 arguments. W7: bytes past the cap are *counted* (`overflow`), not
     stored or echoed; Enter on such a line is `Action::TooLong` (`line too long (max 100)`), and
@@ -214,12 +223,35 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `commands::exit_code`: digits only, `0..=u64::MAX`; signs (`+5`, `-1`), overflow, non-digits
     and two arguments are refused with distinct messages. No `run <program>` (single image).
   - `kernel/src/supervisor.rs` (W7, #62) — `kernel_main` → `run_shell` → `Supervisor::run(hlt)`;
-    the boot task is the idle task (`yield_now` + `idle`). Any ending (exit with any code, or a
-    fault) is reported and restarted; `MAX_QUICK_CRASHES = 3` crashes in a row (fault, or exit
+    the boot task is the idle task (`yield_now` + `idle`). Any ending (exit with any code, a
+    `kill`, or a fault) is reported and restarted; a kill (`Ended::Killed`) is not a crash; `MAX_QUICK_CRASHES = 3` crashes in a row (fault, or exit
     101) each within `STARTUP_GRACE_MS = 1000` of starting stop it (`Stopped::CrashLoop`). Input
     left in the buffer is discarded before each start (no type-ahead into a new shell). It waits
     on the task with `scheduler::is_alive(id)` and classifies the ending by the
-    `user_exits()`/`user_faults()` deltas (sound only with one user task at a time). The program
+    `user_exits()`/`scheduler::user_kills()`/`user_faults()` deltas (sound only with one user task
+    at a time).
+- **System info, task list and `kill` (stretch, #67–#71)**:
+  - `SYS_SYSINFO(ptr, len)` — `len` must be exactly `abi::SYSINFO_SIZE` (120) or
+    `InvalidArgument`; `sysinfo::snapshot()` reads each value under its own lock in turn (no
+    lock held across another), *then* `with_user_bytes_mut` copies it out, so `MAPPER` never
+    nests the scheduler/heap/framebuffer locks. The CPU name is not in it: `cpuid` is
+    unprivileged, so `fetch` calls `abi::cpu_brand` itself. `memory::frames_total()` is counted
+    once at init by arithmetic (a lib test checks it against `usable_frames().count()`).
+  - `SYS_TASKS(ptr, len)` — `scheduler::task_infos` builds one `abi::TaskInfo` per live task (the
+    caller first, `Running`, then the queue in run order; finished tasks left out; kernel tasks
+    listed) into a fixed `[_; MAX_TASKS]` under the scheduler lock, then copies out. `len` must be
+    whole records (`TASK_INFO_SIZE` 48) or `InvalidArgument`; `len == 0` just counts; it returns
+    the total count, so a short buffer can tell. Ticks are charged by `scheduler::on_tick` (the
+    timer ISR's one scheduler call: charge `current`, then rotate if preemption is on; a no-op
+    until `init` sets `INITIALIZED`, so the ISR never runs the allocating lazy init).
+  - `SYS_KILL(id)` → `scheduler::kill(raw id)`: user tasks only (`KernelTask` →
+    `PermissionDenied`, unknown/ended → `NoSuchTask`), and it only *marks*. The task ends itself
+    at a safe point: `syscall_handler` calls `exit_if_killed()` after every dispatch (so a
+    self-kill never returns), `SYS_READ`'s poll loop gives up when `kill_requested()`, the timer
+    ISR retires a resumed task whose frame shows CPL 3 (`note_kill` + `exit_from_isr`), and
+    `user_task_entry` checks before the first `iretq`. Never retire a queued task directly: it
+    may have been preempted inside `with_user_bytes` holding `MAPPER`. Counted in
+    `scheduler::user_kills()` when the task actually ends. The program
     is a `Spawner` fn, so tests pass raw faulting programs; `run_once` drives one run.
 - **Text output**: the kernel renders text by software-blitting glyphs onto a UEFI GOP pixel
   framebuffer (`kernel/src/framebuffer.rs`, via `noto-sans-mono-bitmap`), not the legacy VGA text
@@ -228,14 +260,15 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   file *is* tracked in git despite `/docs` being gitignored — it was committed before the ignore
   rule). Serial output (`kernel/src/serial.rs`, `uart_16550`) is what tests report through.
 - **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus
-  thirty-four integration test binaries under `kernel/tests/`, each with different semantics.
+  thirty-eight integration test binaries under `kernel/tests/`, each with different semantics.
   Seven (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
   `ring3_page_fault`, `kernel_invalid_opcode`) set `harness = false` in
   `kernel/Cargo.toml`; the rest use the normal custom test harness, which runs a binary's
   `#[test_case]`s **in name order, not file order**. Tests that assert an exact
   interleaving (`cooperative_yield`, `run_queue`, `task_exit`, `syscall_exit_yield`, `elf_exec`, `console`,
-  `syscall_read`, `shell_session`, `shell_restart`, `shell_malformed_input`) call
-  `scheduler::set_preemption(false)` after `kernel::init()`; a tick would otherwise reorder them. **Heap-allocating tests must go in an integration
+  `syscall_read`, `shell_session`, `shell_restart`, `shell_malformed_input`, `syscall_sysinfo`,
+  `shell_stretch_session`) call `scheduler::set_preemption(false)` after `kernel::init()`; a tick
+  would otherwise reorder them (`syscall_tasks` and `task_kill` set it per test). **Heap-allocating tests must go in an integration
   binary, not the lib unit-test binary**: the `memory.rs` frame-allocator tests corrupt the lib
   binary's heap for any test that runs after them (design-review item 15).
   - `basic_boot.rs` — smoke test; framebuffer init only, does **not** call `kernel::init()`
@@ -329,6 +362,23 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     blank lines, Ctrl-C (also on an overlong line), erasing an overflow, refused `exit` codes and
     a >256-byte flood (`dropped()` counts the excess, a multi-byte key whole), then `echo ok`;
     the transcript matches exactly, `user_faults()` unchanged, Ctrl-D exits 0, stack reaped.
+  - `syscall_sysinfo.rs` — full init, preemption off; #67: the program's record equals the
+    kernel's own heap/frame/screen/task values *exactly* (it yields right after the call, so
+    nothing changes in between); kernel, non-canonical, read-only, past-the-top buffers →
+    `BadAddress`, lengths 119/121/0 → `InvalidArgument`, and nothing written by any of them.
+  - `syscall_tasks.rs` — full init; #69: with two named kernel workers queued, the listing is
+    the program (user, running), `idle`, `worker-a`, `worker-b` with the right ids; a one-record
+    buffer gets the full count and one record (the next slot untouched); `len 0` counts; 47 bytes
+    and bad pointers are refused; with preemption on, ticks go to whichever task was running.
+  - `task_kill.rs` — full init; #70: kernel-side kill refuses kernel/unknown/ended tasks; a Ring 3
+    spinner ends at a tick, a task blocked in `read` ends without a key, a Ring 3 program gets
+    `PermissionDenied` for kernel tasks and never returns from killing itself; a task looping in
+    `SYS_SYSINFO` (holding `MAPPER` with IF=1) is killed five times with `MAPPER` free, and heap
+    and frames level, after each.
+  - `shell_stretch_session.rs` — full init, preemption off; #71, the stretch deliverable: through
+    `Supervisor::run_once`, `help`, `fetch` and `ps` (checked by shape against the kernel's own
+    values and `abi::cpu_brand`), refused `kill`s, then `kill <shell id>`: `Ended::Killed`, heap
+    and frames back to baseline, and the next run comes back to a prompt.
   - `preemption.rs` — full init, preemption on; the W2 deliverable proof: CPU-bound
     never-yielding tasks hit exact totals within a tick budget, all GPRs survive preemption, heap
     churn, fresh-task IF, preemption-off never switches, and cooperative + preempted tasks mixed.
@@ -355,7 +405,10 @@ the shell can't run programs and its respawn policy lives in `kernel_main`, `SYS
 glyphs with `MAPPER` held and IF=0, and the real IRQ1/scancode path has no automated test), and W7
 44–48 (exception handlers no QEMU test can reach [`#SS`/`#AC` under TCG], the supervisor's
 counter-based classification and its guard ignoring quick clean exits, an overlong line's unseen
-bytes, the full-framebuffer scroll under IF=0, NMI only counted and `#MC` panicking through a lock).
+bytes, the full-framebuffer scroll under IF=0, NMI only counted and `#MC` panicking through a lock),
+and the stretch commands' 49–53 (`kill` deferred/user-only/no signals, any user task may kill any
+other, `SYS_SYSINFO` not one atomic snapshot, sampled ticks, syscall numbers still hand-copied
+though the records are shared).
 Item 6's heap-in-ISR hazard, item 9 (`#GP` handler) and item 34 (every exception vector) are
 addressed; W7 also addressed parts of 30 (NMI/`#MC` IST), 39 (control keys, type-ahead across
 restarts), 40 (scrolling), 41 (lifecycle in `supervisor.rs`) and 43 (decoder tested). Unlike the spec above, this file is untracked (`/docs` is gitignored), so
@@ -372,7 +425,8 @@ it's a local reference only and won't exist on a fresh clone.
   `static mut`. Other sanctioned forms: atomics (`TICKS`, `ISR_DEPTH`, `PREEMPTION`, `USER_FAULTS`,
   `LAST_USER_FAULT`, `NMIS`, `SPURIOUS_IRQS`, and
   `syscall.rs`'s `KERNEL_STACK`/`USER_RSP`, which the entry stub reads/writes as plain `u64`s via
-  `sym`, plus `USER_EXITS`/`LAST_EXIT_CODE`, `user.rs`'s `ENTRY` and `input.rs`'s `DROPPED`), a const-initialized `spin::Mutex` where no lazy init is needed (`PICS`, `input.rs`'s `INPUT`), `gdt.rs`'s `Tss(UnsafeCell<..>)` wrapper (the CPU reads the TSS directly; written only with IF=0), the
+  `sym`, plus `USER_EXITS`/`LAST_EXIT_CODE`, `user.rs`'s `ENTRY`, `input.rs`'s `DROPPED` and
+  `scheduler.rs`'s `USER_KILLS`/`INITIALIZED`), a const-initialized `spin::Mutex` where no lazy init is needed (`PICS`, `input.rs`'s `INPUT`), `gdt.rs`'s `Tss(UnsafeCell<..>)` wrapper (the CPU reads the TSS directly; written only with IF=0), the
   `#[global_allocator]` `GuardedHeap` (its `LockedHeap` has its own internal lock), and test-local `lazy_static!` IDTs in integration tests. The one `static mut` exception,
   `gdt.rs`'s IST stacks (one per `new_ist_stack!` expansion: `#DF`, NMI, `#MC`), is accessed
   only via `&raw const`/`&raw mut`, never a reference — see `kernel-safety-reviewer` for the full
