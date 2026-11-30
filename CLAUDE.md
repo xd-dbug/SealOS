@@ -38,6 +38,12 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
 ## Build / run / test
 
 - `cargo run` (from repo root) — builds the kernel, boots it in QEMU with a display.
+  `cargo run -- --image-only [path]` writes the same UEFI disk image (one shared
+  `create_image` in `src/main.rs`) to `path` (default `dist/seal_os.img` at the repo root,
+  gitignored; a relative `path` is relative to the working directory) and exits without
+  QEMU, for booting in a VM you set up yourself (README "Running in your own VM"). Run it from
+  the repo root: inside `user/` or `kernel/`, their `.cargo/config.toml` retargets the runner's
+  own build to bare metal.
 - `cd kernel && cargo test` — runs the QEMU-based test suite headless. **Requires the runner to
   already be built**: `kernel/.cargo/config.toml` points at the prebuilt `../target/debug/runner`,
   so on a clean checkout run `cargo build` (or `cargo run`) from the repo root first. Each test

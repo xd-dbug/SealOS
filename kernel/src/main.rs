@@ -18,7 +18,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     if let Some(framebuffer) = boot_info.framebuffer.as_mut() {
         kernel::framebuffer::init(framebuffer);
-        println!("Hello World{}", "!");
+        // println!("Hello World{}", "!");
 
         kernel::init(physical_memory_offset, memory_regions);
 
