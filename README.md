@@ -175,9 +175,16 @@ cargo run
 # Run the kernel's unit + integration tests (also boots QEMU, headless,
 # and reports results via the isa-debug-exit device)
 cd kernel && cargo test
+
+# Write the bootable disk image without booting it (default: dist/seal_os.img)
+cargo run -- --image-only [path]
 ```
 
 Both commands cross-compile against the custom `x86_64-seal_os.json` target using `-Z build-std`, which is why the toolchain must be nightly with `rust-src` installed.
+
+### Running in your own VM
+
+`cargo run` builds a disk image and boots it, but the image is a complete installed disk on its own: a GPT disk whose only partition is an EFI System Partition holding the bootloader at `\EFI\BOOT\BOOTX64.EFI` (the path UEFI firmware tries with no boot entry), the kernel and its boot config. `--image-only` writes that image as a build output, so any VM manager can boot it. In virt-manager: **New VM → Import existing disk image** → choose the `.img`, OS "Generic", 256 MiB and 1 vCPU (the kernel uses one CPU) → **Customize before install** → Overview → Firmware: **UEFI**, then **Apply** (it can't be changed after the first boot; with BIOS firmware the VM hangs at "Booting from Hard Disk...", because the image's MBR is only a GPT placeholder with no boot code), and remove the **NIC**: the kernel has no network driver, and with the NIC attached the VM won't start unless libvirt's `default` network is running (on Arch, that network needs the `dnsmasq` package). Tested under KVM on both the i440FX and Q35 chipsets, with the keyboard working. The kernel never writes to its disk, so every boot is a fresh install.
 
 ## Testing
 
