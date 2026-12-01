@@ -49,17 +49,35 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   so on a clean checkout run `cargo build` (or `cargo run`) from the repo root first. Each test
   binary boots in its own QEMU instance; results are reported over a virtual serial port and via
   QEMU's `isa-debug-exit` device, translated back into a normal 0/1 process exit code for cargo.
-  `cargo test` from the repo root runs the four host-side tests: `tests/user_elf.rs` (checks the
+  **Time budget (W9, #75)**: the runner waits for a test binary's QEMU at most
+  `DEFAULT_TEST_BUDGET` (60 s; the slowest binary, `task_stacks`, takes ~10 s), then kills it,
+  prints "timed out ... and was killed" on stderr and exits **124** (vs 1 for a reported failure).
+  `LONG_TESTS` in `src/main.rs` lists binaries allowed longer, by name with cargo's `-<hash>`
+  stripped (`stability`: 7 min; the runner also prints its wall-clock time);
+  `SEAL_TEST_TIMEOUT=<seconds>` overrides every budget for one run (0 = no limit). QEMU's stdin
+  is `/dev/null` for tests, so a killed QEMU can't leave the terminal in raw mode, and each binary
+  gets its own copy of the OVMF variable store (`OVMF_VARS-<binary>.fd` beside its image), so two
+  QEMUs can run at once. **Opt-in binaries** (`test = false`, run with `cargo test --test
+  <name>`): `stability` (the 5-minute run, #78; `SEAL_STABILITY_MS=<ms>` at build time shortens
+  it) and `hang` (`SEAL_TEST_TIMEOUT=5 cargo test --test hang` must fail with 124).
+  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and five
+  host-side test files: `tests/user_elf.rs` (checks the
   built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
   editor/parser, `user/src/line.rs` included with `#[path]`), `tests/shell_commands.rs`
-  (`user/src/commands.rs`, the same way) and `tests/shell_report.rs` (`user/src/abi.rs` and
+  (`user/src/commands.rs`, the same way), `tests/shell_report.rs` (`user/src/abi.rs` and
   `user/src/report.rs`; it declares `abi` at its root because `report.rs` reaches it as
-  `crate::abi`).
+  `crate::abi`) and `tests/boot_image.rs` (#77: builds the image with
+  `env!("CARGO_BIN_EXE_runner") --image-only`, boots it headless on QEMU `pc` and `q35` in
+  parallel, each with its own image/vars copy under `CARGO_TARGET_TMPDIR` and its QMP socket in
+  the system temp dir (a unix socket path must fit ~107 bytes; a deep checkout overflowed it), types
+  through QMP `send-key` (emulated PS/2 keyboard → 8042 → IRQ1), reads the shell's replies from
+  serial (`\r` stripped), and kills QEMU itself; every wait has a deadline; ~5 s).
   For the full exit-code plumbing and how to tell a real test failure apart from a triple fault
   or hang, see the `qemu-test-diagnostician` agent below.
 - Requires a pinned nightly toolchain (`rust-toolchain.toml`: `nightly-2026-07-19`, includes
-  `rust-src`) and OVMF UEFI firmware. The firmware paths are **hardcoded** in `src/main.rs`
-  (`OVMF_CODE`/`OVMF_VARS`) to the Arch `edk2-ovmf` layout,
+  `rust-src`) and OVMF UEFI firmware. The firmware paths are **hardcoded** in `src/ovmf.rs`
+  (`OVMF_CODE`/`OVMF_VARS`, shared by the runner and `tests/boot_image.rs` via `#[path]`) to the
+  Arch `edk2-ovmf` layout,
   `/usr/share/OVMF/x64/OVMF_{CODE,VARS}.4m.fd` — there's no env-var override, so other distros
   need those constants edited.
 
@@ -143,12 +161,16 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   hand-off via `switch_from_isr`; frees nothing, `reap` frees later), counted in `user_faults()`,
   with the vector in `last_user_fault()`; from CPL 0 it panics with a `concat!`ed literal message
   (`"EXCEPTION: <NAME> in kernel mode"`). Exceptions: CPL 0 `#PF` halts, `#BP` at CPL 0 reports and
-  resumes, `#DF`/`#MC` always panic, NMI is counted and ignored. A selector-format error code
+  resumes (a Ring 3 `int3` is a `#GP`: every gate is DPL 0, so `breakpoint_handler` has no CPL 3
+  branch since W9), `#DF`/`#MC` always panic, NMI is counted and ignored. A selector-format error code
   (`#TS`/`#NP`/`#SS`/`#GP`) with EXT set panics even from CPL 3 (the CPU faulted delivering an
   external event, not running the user's instruction). The handler signature must match whether
-  the CPU pushes an error code (the macro's `error_code`/`selector_error_code` forms). `#DF`, NMI
-  and `#MC` have their own IST stacks (`gdt::{DOUBLE_FAULT,NMI,MACHINE_CHECK}_IST_INDEX`, from
-  `new_ist_stack!`), since NMI/`#MC` can land in the syscall stub's user-RSP windows. Vector 39
+  the CPU pushes an error code (the macro's `error_code`/`selector_error_code` forms). `#DF`, NMI,
+  `#MC` and `#DB` have their own IST stacks (`gdt::{DOUBLE_FAULT,NMI,MACHINE_CHECK,DEBUG}_IST_INDEX`,
+  from `new_ist_stack!`), since NMI/`#MC` can land in the syscall stub's user-RSP windows, and a
+  `#DB` held back by `mov ss` could be delivered there on purpose (CVE-2018-8897; W9, #79; not
+  reachable today, see `DEBUG_IST_INDEX`). The Ring 3 `#DB` kill therefore runs on an IST stack:
+  `exit_from_isr`/`switch_from_isr` allow that only for a task that never resumes. Vector 39
   (spurious IRQ7) has a handler that sends no EOI. QEMU's TCG raises `#GP`, not `#SS`, for a
   non-canonical stack access and doesn't do `#AC`, so no test reaches those handlers.
 - **Ring 3 (Layer 5 W3)**:
@@ -205,7 +227,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     the ISR and the test hook `input::inject`, so not a lock-free SPSC ring), every access under
     `without_interrupts`. Full buffer: the **newest** key is dropped, whole (never half a UTF-8
     sequence), and counted in `dropped()`. Echo is the reader's job. `clear()` returns how many
-    bytes it discarded.
+    bytes it discarded. The IRQ1 handler bumps `interrupts::keyboard_irqs()` (W9) before reading
+    the port, one per scancode, which lets the 8042 tests check one interrupt per byte.
   - `SYS_READ(ptr, len)` — `user::with_user_bytes_mut` requires `PRESENT | USER_ACCESSIBLE |
     WRITABLE` at all four levels (so `read` can't be aimed at read-only text) and validates
     *before* any input is taken; a bad pointer returns `BadAddress` and eats no keystroke. With
@@ -264,11 +287,16 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   buffer at `0xb8000` — that address doesn't exist under a UEFI-only `bootloader` 0.11+ setup. See
   `docs/superpowers/specs/2026-07-09-vga-text-mode-design.md` for the full rationale (this one
   file *is* tracked in git despite `/docs` being gitignored — it was committed before the ignore
-  rule). Serial output (`kernel/src/serial.rs`, `uart_16550`) is what tests report through.
+  rule). Serial output (`kernel/src/serial.rs`, `uart_16550`) is what tests report through; it
+  ends lines in `\r\n`. The real kernel's panic handler (`main.rs`) prints to serial first, then
+  the screen (W9), so a headless boot (the boot-image test, a VM with `-serial`) shows why it
+  stopped instead of just going quiet.
 - **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus
-  thirty-eight integration test binaries under `kernel/tests/`, each with different semantics.
-  Seven (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
-  `ring3_page_fault`, `kernel_invalid_opcode`) set `harness = false` in
+  forty integration test binaries under `kernel/tests/` in the default suite and two opt-in ones
+  (`stability`, `hang`; see "Build / run / test"), each with different semantics.
+  Eight (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
+  `ring3_page_fault`, `kernel_invalid_opcode`, `kernel_debug_ist`; also the opt-in `hang`) set
+  `harness = false` in
   `kernel/Cargo.toml`; the rest use the normal custom test harness, which runs a binary's
   `#[test_case]`s **in name order, not file order**. Tests that assert an exact
   interleaving (`cooperative_yield`, `run_queue`, `task_exit`, `syscall_exit_yield`, `elf_exec`, `console`,
@@ -352,12 +380,25 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     shell; the write-tap transcript matches exactly (echo, rub-out, unknown command, `help`),
     `exit 7` is recorded, `user_faults()` unchanged, stack reaped to the heap baseline.
   - `user_exceptions.rs` — full init, preemption on; #64: Ring 3 `#DE`, `#UD`, `#DB` (`popfq`
-    with TF) each kill only their task, checked through `last_user_fault()`, while a
+    with TF; W9 adds TF set into `syscall`, with and without `mov ss` before it, which raise no
+    CPL 0 `#DB` under TCG or KVM, and a Ring 3 `int3`, killed as `#GP`) each kill only their task,
+    checked through `last_user_fault()`, while a
     never-yielding kernel worker keeps advancing; a non-canonical stack push is accepted as
     `#SS` (hardware) or `#GP` (QEMU TCG); `int 2` (NMI) and `int 39` (spurious IRQ7) return and
     count; heap back to baseline.
   - `kernel_invalid_opcode.rs` — harness = false, full init; a Ring 0 `ud2` must reach the
     panic handler with exactly `"EXCEPTION: INVALID OPCODE in kernel mode"`, from the handler.
+  - `kernel_debug_ist.rs` — harness = false, full init; #79: RSP set non-canonical, then `int 1`
+    from Ring 0 must reach `"EXCEPTION: DEBUG in kernel mode"` from the handler, which it can
+    only do on its own IST stack (without one it was a double fault).
+  - `keyboard_irq.rs` — full init, preemption off; #76: keys sent through the 8042 (`0xD2`,
+    "write keyboard output buffer") arrive through the real IRQ1 handler: a line, every printable
+    character with Shift, BS/Enter/Ctrl-C/Ctrl-D, held keys, an untranslated set-1 code, and a
+    full buffer dropping keys in the handler while interrupts keep coming; one `keyboard_irqs()`
+    per scancode (which also proves the EOI); typing with IF=0 is an error, not a hang. The
+    typing helper is `kernel/tests/common/ps2.rs` (each user says `#[path = "common/ps2.rs"]
+    mod ps2;`): test equipment, kept out of `kernel/src`, where a `#[cfg(test)]` item would be
+    invisible to integration tests anyway. Every wait in it has a 250 ms deadline.
   - `shell_restart.rs` — full init, preemption off; #62: `Supervisor::run_once` with planned
     programs (the shell, raw fault / panic-exit / clean-exit / slow-fault programs): exit codes
     reported across cycles with heap *and* `memory::frames_in_use()` unchanged, type-ahead
@@ -385,6 +426,20 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `Supervisor::run_once`, `help`, `fetch` and `ps` (checked by shape against the kernel's own
     values and `abi::cpu_brand`), refused `kill`s, then `kill <shell id>`: `Ended::Killed`, heap
     and frames back to baseline, and the next run comes back to a prompt.
+  - `stability.rs` — opt-in (`cargo test --test stability`), full init, **preemption on**; #78,
+    the W9 deliverable: `Supervisor::run_once` cycles until `uptime_ms()` passes 300 000, rotating
+    `Builtins` (help, echo, uptime, fetch, ps, `exit n`), `Malformed` (overlong line, control/DEL/
+    non-ASCII bytes, Ctrl-C, a 300-key flood with IF=0, refused commands, Ctrl-D), `Kill` (`ps`
+    then `kill <own id>`) and `Quick` (`exit`), with keys injected or typed through `common/ps2.rs`
+    on alternate turns of the rotation, beside a `churn` kernel task allocating on the heap. The
+    script steps only when the transcript ends with the prompt and no key is unread (the idle
+    closure runs on every switch back, not only when the shell blocks); `fetch`/`ps`/`uptime`
+    are checked by shape. After every cycle, with `churn` parked by a ticket handshake: heap,
+    frames, task count at baseline; faults never move; kills/exits/`dropped()` move only as
+    scripted. Prints a summary (2026-11-30, final code: 3461 cycles, 15 576 commands, 274 218
+    scancodes, 300.0 s uptime in 302.4 s wall clock).
+  - `hang.rs` — opt-in, harness = false; #75: `cli; hlt` forever, so the runner's budget is what
+    ends it (exit status 124).
   - `preemption.rs` — full init, preemption on; the W2 deliverable proof: CPU-bound
     never-yielding tasks hit exact totals within a tick budget, all GPRs survive preemption, heap
     churn, fresh-task IF, preemption-off never switches, and cooperative + preempted tasks mixed.
@@ -414,10 +469,14 @@ counter-based classification and its guard ignoring quick clean exits, an overlo
 bytes, the full-framebuffer scroll under IF=0, NMI only counted and `#MC` panicking through a lock),
 and the stretch commands' 49–53 (`kill` deferred/user-only/no signals, any user task may kill any
 other, `SYS_SYSINFO` not one atomic snapshot, sampled ticks, syscall numbers still hand-copied
-though the records are shared).
+though the records are shared), and W9's 54–58 (the runner's budget is a name table, the
+stability run is one scripted workload on one configuration, the boot-image test leans on QEMU's
+QMP and serial, a CPL 0 `#DB` on `syscall_entry` would still panic, the 8042 helper assumes
+QEMU's controller).
 Item 6's heap-in-ISR hazard, item 9 (`#GP` handler) and item 34 (every exception vector) are
 addressed; W7 also addressed parts of 30 (NMI/`#MC` IST), 39 (control keys, type-ahead across
-restarts), 40 (scrolling), 41 (lifecycle in `supervisor.rs`) and 43 (decoder tested). Unlike the spec above, this file is untracked (`/docs` is gitignored), so
+restarts), 40 (scrolling), 41 (lifecycle in `supervisor.rs`) and 43 (decoder tested); W9
+addressed 43's IRQ1 gap and more of 30 (`#DB` IST). Unlike the spec above, this file is untracked (`/docs` is gitignored), so
 it's a local reference only and won't exist on a fresh clone.
 
 ## Conventions
@@ -429,12 +488,12 @@ it's a local reference only and won't exist on a fresh clone.
   to nothing.
 - Shared/static state uses `lazy_static!` + `spin::Mutex`/`conquer_once::spin::OnceCell`, not bare
   `static mut`. Other sanctioned forms: atomics (`TICKS`, `ISR_DEPTH`, `PREEMPTION`, `USER_FAULTS`,
-  `LAST_USER_FAULT`, `NMIS`, `SPURIOUS_IRQS`, and
+  `LAST_USER_FAULT`, `NMIS`, `SPURIOUS_IRQS`, `KEYBOARD_IRQS`, and
   `syscall.rs`'s `KERNEL_STACK`/`USER_RSP`, which the entry stub reads/writes as plain `u64`s via
   `sym`, plus `USER_EXITS`/`LAST_EXIT_CODE`, `user.rs`'s `ENTRY`, `input.rs`'s `DROPPED` and
   `scheduler.rs`'s `USER_KILLS`/`INITIALIZED`), a const-initialized `spin::Mutex` where no lazy init is needed (`PICS`, `input.rs`'s `INPUT`), `gdt.rs`'s `Tss(UnsafeCell<..>)` wrapper (the CPU reads the TSS directly; written only with IF=0), the
   `#[global_allocator]` `GuardedHeap` (its `LockedHeap` has its own internal lock), and test-local `lazy_static!` IDTs in integration tests. The one `static mut` exception,
-  `gdt.rs`'s IST stacks (one per `new_ist_stack!` expansion: `#DF`, NMI, `#MC`), is accessed
+  `gdt.rs`'s IST stacks (one per `new_ist_stack!` expansion: `#DF`, NMI, `#MC`, `#DB`), is accessed
   only via `&raw const`/`&raw mut`, never a reference — see `kernel-safety-reviewer` for the full
   rule.
 
@@ -448,7 +507,8 @@ finished tutorial layers.
   (PIC/keyboard/timer), physical memory manager, paging/virtual memory, kernel heap allocator.
 - **Layer 4+ (current focus):** process control blocks, context switching, scheduling,
   Ring 3 / privilege separation, syscalls, shell (W6 built it, W7 hardened it; see "Shell and
-  keyboard input" above).
+  keyboard input" above), then W9's stability and end-to-end testing (runner timeouts, the 8042
+  IRQ1 test, the 5-minute run, the boot-image test, the `#DB` IST).
 
 Completion status is tracked on the project board (below) and in the burndown sheet and proposal
 doc (outside this repo) — not in this file. If status matters for a task, check the board or ask
