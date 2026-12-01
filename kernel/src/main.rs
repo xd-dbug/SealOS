@@ -75,6 +75,10 @@ fn trivial_assertion() {
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Serial first: it is what a headless boot (the boot-image test, a VM with
+    // `-serial`) can see, and it is the lock less likely to be the one held by
+    // whatever panicked mid-print.
+    kernel::serial_println!("KERNEL PANIC: {}", info);
     println!("KERNEL PANIC: {}", info);
     loop {}
 }

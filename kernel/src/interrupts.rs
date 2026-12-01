@@ -23,7 +23,6 @@ lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
         idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.debug.set_handler_fn(debug_handler);
         idt.breakpoint.set_handler_fn(breakpoint_handler);
         idt.overflow.set_handler_fn(overflow_handler);
         idt.bound_range_exceeded.set_handler_fn(bound_range_handler);
@@ -42,7 +41,7 @@ lazy_static! {
         idt.hv_injection_exception.set_handler_fn(hv_injection_handler);
         idt.vmm_communication_exception.set_handler_fn(vmm_communication_handler);
         idt.security_exception.set_handler_fn(security_exception_handler);
-        // Safety (all three): each index names a TSS slot `gdt.rs` fills with
+        // Safety (all four): each index names a TSS slot `gdt.rs` fills with
         // its own stack, used by no other vector.
         unsafe {
             // Double faults run on their own dedicated stack so a kernel
@@ -56,6 +55,10 @@ lazy_static! {
                 .set_stack_index(gdt::NMI_IST_INDEX);
             idt.machine_check.set_handler_fn(machine_check_handler)
                 .set_stack_index(gdt::MACHINE_CHECK_IST_INDEX);
+            // A `#DB` can be held back until the CPU is at CPL 0 on the
+            // user's RSP (see `gdt::DEBUG_IST_INDEX`).
+            idt.debug.set_handler_fn(debug_handler)
+                .set_stack_index(gdt::DEBUG_IST_INDEX);
         }
         idt[InterruptIndex::Timer.as_u8()]
             .set_handler_fn(timer_interrupt_handler);
@@ -133,13 +136,19 @@ impl Drop for IsrGuard {
 /// its `switch` returns, below.
 ///
 /// Both `swap` and `store` run with interrupts masked (the handler's gate
-/// cleared IF, and the resumed side is still inside its handler), so nothing
-/// can observe the transient 0.
+/// cleared IF, and the resumed side is still inside its handler), so no
+/// maskable interrupt can observe the transient 0. An NMI (or `#MC`) ignores
+/// IF and can land in between, but neither depends on the depth: the NMI
+/// handler's own guard takes it from 0 to 1 and back, a net no-op, and it
+/// neither allocates nor reads `in_interrupt`; `#MC` panics whatever the
+/// depth says.
 ///
 /// # Safety
 /// Everything `context::switch` requires, and the caller must be an interrupt
-/// handler running on the interrupted task's own stack that has already sent
-/// its EOI and holds no locks.
+/// handler that has already sent its EOI and holds no locks, running on the
+/// interrupted task's own stack, or on an IST stack if the interrupted task
+/// will never be resumed (`scheduler::exit_from_isr` from the `#DB` handler):
+/// a task that resumes must find its parked depth where it left it.
 pub(crate) unsafe fn switch_from_isr(
     old_rsp: *mut x86_64::VirtAddr,
     new_rsp: x86_64::VirtAddr,
@@ -164,9 +173,9 @@ pub fn init_idt() {
 // | vec | name | error code | policy |
 // |-----|------|------------|--------|
 // | 0  | `#DE` divide error         | -        | contain |
-// | 1  | `#DB` debug                | -        | contain: a user `popf` with TF set single-steps into this; the task is killed, so it can't trap again on every instruction (nothing in the kernel sets TF or DR7, so a CPL 0 `#DB` is a bug too) |
+// | 1  | `#DB` debug                | -        | contain, on its own IST stack: a user `popf` with TF set single-steps into this; the task is killed, so it can't trap again on every instruction (nothing in the kernel sets TF or DR7, so a CPL 0 `#DB` is a bug too, or a delayed trap landing on `syscall_entry`; see `gdt::DEBUG_IST_INDEX`) |
 // | 2  | NMI                        | -        | counted and ignored, on its own IST stack; no locks (it ignores IF, so it can interrupt any lock holder) |
-// | 3  | `#BP` breakpoint           | -        | CPL 0: report and resume (`int3` is a kernel debugging aid). CPL 3 can't reach it (the gate is DPL 0, so a user `int3` is a `#GP`); if it ever could, contain |
+// | 3  | `#BP` breakpoint           | -        | CPL 0: report and resume (`int3` is a kernel debugging aid). CPL 3 can't reach it (the gate is DPL 0, so a user `int3` is a `#GP`); a DPL 3 gate would need a containing handler first |
 // | 4  | `#OF` overflow             | -        | contain (`into` is `#UD` in 64-bit mode, so only `int 4` from CPL 0 gets here) |
 // | 5  | `#BR` bound range          | -        | contain (`bound` is `#UD` in 64-bit mode, same as `#OF`) |
 // | 6  | `#UD` invalid opcode       | -        | contain |
@@ -328,17 +337,17 @@ fn contain(
 }
 
 /// Handles `int3`/breakpoint exceptions by logging and returning (execution
-/// resumes). Ring 3 can't get here (see the table), but if a DPL 3 gate ever
-/// let it, resuming a user program into a debugger that doesn't exist would
-/// be meaningless, so it would be contained like any other fault.
+/// resumes): a kernel debugging aid. Only kernel code gets here. The gate is
+/// DPL 0, like every gate in this IDT, so a Ring 3 `int3` is a `#GP` instead
+/// (`tests/user_exceptions.rs` checks that), and the CPL 3 branch this used
+/// to have could never run. Should a DPL 3 gate ever be wanted (for a user
+/// debugger), the handler must contain CPL 3 again rather than resume.
 extern "x86-interrupt" fn breakpoint_handler(
     stack_frame: InterruptStackFrame)
 {
     let _isr = IsrGuard::enter();
+    debug_assert_eq!(stack_frame.code_segment.rpl(), PrivilegeLevel::Ring0, "a DPL 0 gate taken from Ring 3");
     println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
-    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
-        kill_user_task(ExceptionVector::Breakpoint, "BREAKPOINT", &stack_frame);
-    }
 }
 
 /// Double faults are unrecoverable here, so this just reports and panics
@@ -437,7 +446,14 @@ pub fn last_user_fault() -> Option<ExceptionVector> {
 /// exception handler (`syscall::syscall_handler`'s unsafe-return kill), so
 /// `user_faults` covers every kill, not just exceptions.
 pub(crate) fn count_user_fault() {
-    LAST_USER_FAULT.store(NO_VECTOR, Ordering::Relaxed);
+    record_user_fault(NO_VECTOR);
+}
+
+/// The one place both fault counters are written, always together and in
+/// this order, so `last_user_fault` always describes the kill `user_faults`
+/// last counted. `NO_VECTOR` for a kill that wasn't an exception.
+fn record_user_fault(vector: u64) {
+    LAST_USER_FAULT.store(vector, Ordering::Relaxed);
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -453,8 +469,7 @@ fn kill_user_task(vector: ExceptionVector, kind: &str, stack_frame: &InterruptSt
     if crate::scheduler::current_stack_top().is_none() {
         return;
     }
-    LAST_USER_FAULT.store(vector as u64, Ordering::Relaxed);
-    USER_FAULTS.fetch_add(1, Ordering::Relaxed);
+    record_user_fault(vector as u64);
     println!(
         "Killing user task {:?}: {} at rip {:?}",
         crate::scheduler::current_id(),
@@ -649,6 +664,7 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(
     use x86_64::instructions::port::Port;
 
     let _isr = IsrGuard::enter();
+    KEYBOARD_IRQS.fetch_add(1, Ordering::Relaxed);
     let mut port = Port::new(0x60);
     let scancode: u8 = unsafe { port.read() };
     // A full buffer drops the key; never wait for room in an ISR.
@@ -659,6 +675,18 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
     }
+}
+
+// Relaxed: a statistic, like `TICKS`.
+static KEYBOARD_IRQS: AtomicU64 = AtomicU64::new(0);
+
+/// Keyboard interrupts (IRQ1) taken since boot, one per scancode byte the
+/// 8042 delivered. Lets a test that types through the controller
+/// (`tests/keyboard_irq.rs`, the stability run) check that every byte it
+/// sent arrived as its own interrupt, which also proves each one was
+/// acknowledged: the PIC holds back the next IRQ1 until the last one's EOI.
+pub fn keyboard_irqs() -> u64 {
+    KEYBOARD_IRQS.load(Ordering::Relaxed)
 }
 
 // Relaxed: a statistic, like `TICKS`.
