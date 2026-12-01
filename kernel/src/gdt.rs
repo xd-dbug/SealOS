@@ -21,6 +21,25 @@ pub const NMI_IST_INDEX: u16 = 1;
 /// mask it either.
 pub const MACHINE_CHECK_IST_INDEX: u16 = 2;
 
+/// IST slot for `#DB` (#79). IF doesn't mask debug exceptions, and one can be
+/// held back past the instruction that raised it: `mov ss`/`pop ss` delays
+/// its debug trap until after the *next* instruction, so `mov ss` then
+/// `syscall` would deliver it at CPL 0 on `syscall_entry`'s first
+/// instruction, before the stub has left the user's RSP (CVE-2018-8897).
+/// Without an IST the CPU would push the frame wherever Ring 3 pointed RSP,
+/// kernel memory included. seal_os isn't exposed today: the dangerous form
+/// needs a data breakpoint in DR7, which Ring 3 can't program, and the TF
+/// forms (`popf` with TF, then `mov ss`, then `syscall`) raised no CPL 0
+/// `#DB` under QEMU's TCG or on an Intel Core Ultra 7 under KVM
+/// (`tests/user_exceptions.rs`). Should one ever arrive, it now panics on
+/// this stack ("in kernel mode") instead of writing through the user's RSP.
+///
+/// The kill path for a Ring 3 `#DB` runs here too, and switches away from
+/// this stack without coming back (`scheduler::exit_from_isr`): the dead task
+/// is never resumed, so nothing left on the stack is needed, and the next
+/// `#DB` starts again from the top.
+pub const DEBUG_IST_INDEX: u16 = 3;
+
 /// Bytes in each IST stack. Generous because the handlers that run on them
 /// panic (`#DF`, `#MC`), and the panic path formats the stack frame.
 const IST_STACK_SIZE: usize = 4096 * 5;
@@ -61,13 +80,14 @@ unsafe impl Sync for Tss {}
 // Task State Segment: on x86_64 its jobs here are RSP0 (the stack for a
 // Ring 3 -> 0 entry, see `set_rsp0`) and the Interrupt Stack Table, alternate
 // stacks the CPU switches to for chosen vectors regardless of the current
-// stack's state (`#DF`, NMI, `#MC`; see the `*_IST_INDEX` constants).
+// stack's state (`#DF`, NMI, `#MC`, `#DB`; see the `*_IST_INDEX` constants).
 lazy_static! {
     static ref TSS: Tss = {
         let mut tss = TaskStateSegment::new();
         tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = new_ist_stack!();
         tss.interrupt_stack_table[NMI_IST_INDEX as usize] = new_ist_stack!();
         tss.interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = new_ist_stack!();
+        tss.interrupt_stack_table[DEBUG_IST_INDEX as usize] = new_ist_stack!();
         Tss(UnsafeCell::new(tss))
     };
 }

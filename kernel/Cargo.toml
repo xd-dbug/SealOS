@@ -43,3 +43,22 @@ harness = false
 [[test]]
 name = "kernel_invalid_opcode"
 harness = false
+
+[[test]]
+name = "kernel_debug_ist"
+harness = false
+
+# Opt-in binaries: `test = false` keeps them out of a plain `cargo test`; run one with
+# `cargo test --test <name>`.
+
+# Hangs on purpose, to check the runner's time budget by hand (#75; see the file).
+[[test]]
+name = "hang"
+harness = false
+test = false
+
+# #78, the 5-minute stability run (see the file). The runner gives it a longer
+# time budget (`LONG_TESTS` in `src/main.rs`).
+[[test]]
+name = "stability"
+test = false

@@ -504,10 +504,16 @@ pub fn exit() -> ! {
 /// Callable only for a task with its own heap stack (not the boot task, which
 /// the scheduler needs as its fallback); callers check `current_stack_top`.
 ///
+/// The handler may be on an IST stack rather than the task's own (`#DB`, see
+/// `gdt::DEBUG_IST_INDEX`): the frames left there belong to a task that never
+/// resumes, so nothing reads them again, and the CPU resets RSP to the top of
+/// that stack on its next delivery.
+///
 /// # Safety
-/// Must be called from an interrupt or exception handler on the ending
-/// task's own kernel stack, holding no locks, with the EOI already sent if it
-/// is a hardware IRQ, and the task must never be resumed.
+/// Must be called from an interrupt or exception handler, on the ending
+/// task's own kernel stack or on an IST stack no live context is using,
+/// holding no locks, with the EOI already sent if it is a hardware IRQ, and
+/// the task must never be resumed.
 pub(crate) unsafe fn exit_from_isr() -> ! {
     debug_assert!(
         crate::interrupts::in_interrupt(),
@@ -526,7 +532,8 @@ pub(crate) unsafe fn exit_from_isr() -> ! {
     });
     // Safety: as in `exit` (`old_rsp` stays valid in `finished` until a later
     // `reap`, the frame is never resumed), plus this is a handler on the
-    // dying task's own stack with no lock held and nothing to EOI.
+    // dying task's own stack (or an IST stack, see above) with no lock held
+    // and the EOI, if any, sent.
     unsafe { crate::interrupts::switch_from_isr(old_rsp, new_rsp) };
     unreachable!("a finished task was switched back into");
 }

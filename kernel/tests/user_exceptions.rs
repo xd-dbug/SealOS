@@ -108,6 +108,60 @@ user_program!(
     "
 );
 
+// #79: TF set, and the first instruction run with it is `syscall`. Its
+// single-step trap, if the CPU raises one after `syscall`, arrives at CPL 0
+// on the first instruction of `syscall_entry`, while RSP is still the
+// user's. Either way `sysretq` gives the user its TF back (from R11), so the
+// `nop` after it traps at CPL 3 and the task dies by `#DB`; the `ud2` is
+// only reached if TF was lost.
+user_program!(
+    single_step_into_syscall_program,
+    "
+    mov eax, 3
+    pushfq
+    or qword ptr [rsp], 0x100
+    popfq
+    syscall
+    nop
+    ud2
+2:
+    jmp 2b
+    "
+);
+
+// The same with `mov ss` just before `syscall`, the CVE-2018-8897 pattern:
+// `mov ss` holds back the debug trap it raises until after the *next*
+// instruction, so a CPU that honours that delivers it after `syscall`, at
+// CPL 0 on the user's RSP. Loading SS with its own value (the user data
+// selector) is legal at CPL 3.
+user_program!(
+    mov_ss_into_syscall_program,
+    "
+    mov eax, 3
+    mov ecx, ss
+    pushfq
+    or qword ptr [rsp], 0x100
+    popfq
+    mov ss, ecx
+    syscall
+    nop
+    ud2
+2:
+    jmp 2b
+    "
+);
+
+// `int3` from Ring 3: every gate is DPL 0, so this is a `#GP` (selector
+// error code naming the `#BP` gate), never `breakpoint_handler`.
+user_program!(
+    breakpoint_program,
+    "
+    int3
+2:
+    jmp 2b
+    "
+);
+
 static PROGRESS: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -172,6 +226,9 @@ fn every_user_exception_kills_only_the_task() {
     killed_by(divide_by_zero_program(), ExceptionVector::Division, "#DE");
     killed_by(invalid_opcode_program(), ExceptionVector::InvalidOpcode, "#UD");
     killed_by(single_step_program(), ExceptionVector::Debug, "#DB");
+    killed_by(single_step_into_syscall_program(), ExceptionVector::Debug, "TF into syscall");
+    killed_by(mov_ss_into_syscall_program(), ExceptionVector::Debug, "TF and mov ss into syscall");
+    killed_by(breakpoint_program(), ExceptionVector::GeneralProtection, "a Ring 3 int3");
     // `#SS` on hardware, `#GP` under QEMU TCG (see the program).
     killed_by_either(
         stack_segment_program(),

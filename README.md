@@ -19,11 +19,11 @@ A hobby x86_64 kernel written in Rust, built as pre-capstone / capstone (PRO390)
 - A shell (Layer 6, Week 6): the keyboard ISR queues decoded keys in a fixed, allocation-free buffer instead of printing them; `read(ptr, len)` hands them to Ring 3 (blocking while none are waiting, and refusing any buffer the program itself couldn't write); `write` now also draws on the framebuffer console, which understands backspace. `cargo run` boots into `user/src/bin/shell.rs`: a `seal> ` prompt, line editing with backspace, and the built-ins `help`, `echo`, `uptime` and `exit [code]`
 - Shell hardening (Layer 6, Week 7): an overlong line is refused instead of running the part that fit; Ctrl-C cancels a line and Ctrl-D at an empty prompt exits (the keyboard now delivers Ctrl+letter as control bytes); `exit` refuses signed, oversized and non-numeric codes; the console scrolls instead of clearing; and `kernel/src/supervisor.rs` restarts the shell after any exit or fault, drops type-ahead meant for the old one, and gives up only after three crashes in a row on startup
 - Stretch commands (buffer week): `fetch` (a neofetch-style report: kernel, uptime, CPU, memory, heap, screen, tasks, beside an ASCII seal), `ps` (every live task with its kind, state, CPU ticks and name) and `kill <id>`. Three new syscalls back them: `sysinfo` and `tasks` copy fixed-layout records (defined once in `user/src/abi.rs` and compiled by both the kernel and user programs) into a validated user buffer, and `kill` marks a user task, which then ends itself at a safe point (the return from a syscall, or a timer tick in Ring 3) so it never dies holding a kernel lock. Kernel tasks can't be killed, and when the shell kills itself the supervisor starts a new one
-- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`, `user_exceptions`, `kernel_invalid_opcode`, `shell_restart`, `shell_malformed_input`, `syscall_sysinfo`, `syscall_tasks`, `task_kill`, `shell_stretch_session`) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device
+- Stability and end-to-end testing (Week 9): a five-minute run (`cargo test --test stability` in `kernel/`) keeps the supervised shell busy with every built-in, malformed input, floods, self-kills and restarts, under timer preemption, beside a kernel task churning the heap, with half its keys typed through the 8042 and the real keyboard interrupt; heap, frames and tasks return to their baseline after every one of its ~3400 shell runs. A host test boots the shipped disk image on QEMU's `pc` and `q35` machines and types into its shell through QEMU's emulated keyboard. The test runner now times out a hung test binary (60 s, exit status 124) instead of waiting forever, and `#DB` runs on its own interrupt stack (the CVE-2018-8897 pattern)
+- A custom `#[no_std]` test harness: unit tests inside `kernel/src/`, plus integration tests (`basic_boot`, `should_panic`, `stack_overflow`, `page_fault`, `heap_allocation`, `higher_half`, `task_stacks`, `context_switch`, `cooperative_yield`, `run_queue`, `task_exit`, `preemption`, `isr_heap_safety`, `general_protection`, `gdt_rsp0`, `user_pages`, `ring3_gp`, `ring3_page_fault`, `ring3_preemption`, `ring3_faults`, `syscall_entry`, `syscall_dispatch`, `syscall_write`, `syscall_exit_yield`, `elf_loader`, `elf_exec`, `input_buffer`, `console`, `syscall_read`, `shell_session`, `user_exceptions`, `kernel_invalid_opcode`, `shell_restart`, `shell_malformed_input`, `syscall_sysinfo`, `syscall_tasks`, `task_kill`, `shell_stretch_session`, `keyboard_irq`, `kernel_debug_ist`, plus the opt-in `stability` run) that boot a real kernel image in QEMU and report pass/fail over the `isa-debug-exit` device, and a host-side test that boots the shipped disk image
 - `cargo run` and `cargo test` both work end-to-end, cross-compiling the kernel and launching QEMU automatically
 
 **Not implemented yet:**
-- A test that drives the real keyboard IRQ (the scancode decoder is tested through `input::push_scancode`, but the port read and EOI only interactively; see the "Done" table below)
 - Clearing the bootloader's leftover lower-half identity mapping (PML4[0]) before per-process page tables (see the "Done" table below)
 - Per-process address spaces, and so a shell that can run other programs (the shell has built-ins only). Ring 3 exists but every user task shares one user image and page table; kernel tasks are threads on that same table, and their stacks have no guard page (an overflow is only caught by a canary check at switch time)
 
@@ -33,7 +33,7 @@ If something in the code looks unfinished or stubbed, it probably is — this pr
 
 Every subsystem in `kernel/src/` checked line-by-line against the actual repo state and its passing tests, since "done" is easy to over-claim from memory. Organized by the pre-capstone Layer 1–3 scope (bootloader, framebuffer/serial, GDT/IDT, hardware interrupts, physical memory, paging, heap). Each row cites the code/test that backs it — recheck it yourself if it matters for something you're relying on, since this decays the same way the bullets above do. Layer 4+ (kernel-thread scheduling, Ring 3, syscalls, a shell) started 2026-10-05; that work (kernel-thread scheduling in Weeks 1-2, Ring 3 in Week 3, syscalls in Week 4, ELF loading in Week 5, the shell in Weeks 6-7) is described in the bullets above and the "Testing" list below and isn't evaluated in these tables.
 
-Current test suite backing all the "proven" claims below: **110 tests across 32 test binaries** (the `lib` and `main` unit-test binaries plus 30 integration binaries: 104 `#[test_case]`s, and the six `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of this check.
+Current test suite backing all the "proven" claims below: **141 tests across 42 test binaries** (the `lib` and `main` unit-test binaries plus 40 integration binaries: 133 `#[test_case]`s, and the eight `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of 2026-11-30, plus the opt-in `stability` and `hang` binaries and 59 host tests (`cargo test` at the repo root).
 
 **1. Bootloader / boot handoff** — done:
 
@@ -71,7 +71,7 @@ Current test suite backing all the "proven" claims below: **110 tests across 32 
 |---|---|---|
 | PIC remapping (vectors 32/40, off the colliding BIOS defaults) | Done | `interrupts.rs`'s `PIC_1_OFFSET`/`PIC_2_OFFSET`, `PICS.lock().initialize()` in `kernel::init()` |
 | Timer (IRQ0) handler + EOI | Done | `timer_interrupt_handler`, `AtomicU64` tick counter, PIT programmed to 100 Hz by `init_pit`; proven by `test_timer_ticks_increase` (and, for preemption, `kernel/tests/preemption.rs`) |
-| Keyboard (IRQ1) handler + EOI | Implemented, partly test-proven | `keyboard_interrupt_handler` reads the scancode and hands it to `input::push_scancode`, which decodes it via `pc-keyboard` (Ctrl+letter mapped to control bytes) and queues the bytes for `SYS_READ` (it no longer prints) — works interactively (`cargo run`), and `kernel/tests/input_buffer.rs` covers everything from the scancode onward (`push_scancode`), but no test raises IRQ1 itself, so the port read and EOI are proven only interactively |
+| Keyboard (IRQ1) handler + EOI | Done (W9) | `keyboard_interrupt_handler` reads the scancode and hands it to `input::push_scancode`, which decodes it via `pc-keyboard` (Ctrl+letter mapped to control bytes) and queues the bytes for `SYS_READ` (it no longer prints). `kernel/tests/keyboard_irq.rs` makes the 8042 raise IRQ1 (command `0xD2`) and checks every printable character, the control chords and a full buffer arrive through the handler, one interrupt per scancode, which also proves the EOI (without it no second IRQ1 arrives); `tests/boot_image.rs` types through QEMU's emulated keyboard into the shipped image |
 | Spurious IRQ7 | Done (W7) | `spurious_interrupt_handler` counts it and sends no EOI; before W7 the vector had no gate, so a spurious IRQ escalated to `#DF`. Proven by `kernel/tests/user_exceptions.rs` |
 
 **5. Physical memory manager** — fully done:
@@ -164,7 +164,8 @@ Three independent Cargo projects live in this repo:
 
 - **Rust nightly**, pinned via `rust-toolchain.toml` (currently `nightly-2026-07-19`) with the `rust-src` component — `rustup` will fetch this automatically the first time you build
 - **QEMU** (`qemu-system-x86_64` on your `PATH`)
-- **OVMF UEFI firmware** — `src/main.rs` currently expects it at `/usr/share/OVMF/x64/OVMF_CODE.4m.fd` and `/usr/share/OVMF/x64/OVMF_VARS.4m.fd` (the Arch `edk2-ovmf` package layout; other distros, e.g. Debian/Ubuntu's `ovmf`, lay the files out differently). If your firmware lives elsewhere, you'll need to edit those constants directly for now — there's no environment-variable override yet.
+- **binutils** (`readelf`), for the host test that checks the built user programs (`tests/user_elf.rs`)
+- **OVMF UEFI firmware** — `src/ovmf.rs` (shared by the runner and the boot-image test) currently expects it at `/usr/share/OVMF/x64/OVMF_CODE.4m.fd` and `/usr/share/OVMF/x64/OVMF_VARS.4m.fd` (the Arch `edk2-ovmf` package layout; other distros, e.g. Debian/Ubuntu's `ovmf`, lay the files out differently). If your firmware lives elsewhere, you'll need to edit those constants directly for now — there's no environment-variable override yet.
 
 ## Build & run
 
@@ -173,12 +174,21 @@ Three independent Cargo projects live in this repo:
 cargo run
 
 # Run the kernel's unit + integration tests (also boots QEMU, headless,
-# and reports results via the isa-debug-exit device)
+# and reports results via the isa-debug-exit device). Needs the runner built
+# first: run `cargo build` or `cargo run` at the repo root once.
 cd kernel && cargo test
+
+# The five-minute stability run (opt-in; SEAL_STABILITY_MS=20000 for a short one)
+cd kernel && cargo test --test stability
+
+# Host-side tests, including booting the shipped disk image on pc and q35
+cargo test
 
 # Write the bootable disk image without booting it (default: dist/seal_os.img)
 cargo run -- --image-only [path]
 ```
+
+Each kernel test binary gets 60 s (`task_stacks`, the slowest, takes about 10): one that never reports a result is killed and fails with exit status 124 and a "timed out" message from the runner, rather than hanging `cargo test`. `SEAL_TEST_TIMEOUT=<seconds>` overrides the budget for a run (0 for none), and `LONG_TESTS` in `src/main.rs` gives the stability run seven minutes.
 
 Both commands cross-compile against the custom `x86_64-seal_os.json` target using `-Z build-std`, which is why the toolchain must be nightly with `rust-src` installed.
 
@@ -220,15 +230,19 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `console.rs` — the console cursor after text, newline, backspace (also at column 0), and after a Ring 3 `write`; output past the last row scrolls up one line instead of clearing
   - `syscall_read.rs` — `read` fills a writable user buffer, returns short when less is buffered, blocks until input arrives, and rejects kernel, non-canonical, read-only and straddling buffers without consuming input
   - `shell_session.rs` — the W6 deliverable: scripted keystrokes drive the embedded shell and the transcript of everything it writes (echo and backspace included) matches exactly; `exit 7` ends it cleanly
-  - `user_exceptions.rs` — Ring 3 `#DE`, `#UD`, `#DB` and a non-canonical stack push each kill only their task, through the right handler, while a kernel task keeps running
+  - `user_exceptions.rs` — Ring 3 `#DE`, `#UD`, `#DB` (also with TF set into `syscall`, with and without `mov ss`), a Ring 3 `int3` (a `#GP`) and a non-canonical stack push each kill only their task, through the right handler, while a kernel task keeps running
   - `kernel_invalid_opcode.rs` — the same kind of exception from Ring 0 still panics
+  - `kernel_debug_ist.rs` — a `#DB` with a wrecked stack pointer still reaches its handler, because it runs on its own interrupt stack
+  - `keyboard_irq.rs` — keys typed through the 8042 controller arrive through the real IRQ1 handler, one interrupt per scancode (see the keyboard row above)
   - `shell_restart.rs` — the supervisor restarts the shell after exits and faults without leaking heap or frames, drops type-ahead, and stops after three quick crashes in a row
   - `syscall_sysinfo.rs` — `sysinfo` reports exactly the kernel's own heap, frame, screen and task numbers, and rejects bad pointers and wrong lengths without writing anything
   - `syscall_tasks.rs` — `tasks` lists every live task with the right id, kind, state and name (the caller first), counts what didn't fit a short buffer, rejects bad buffers; ticks are charged to whichever task was running
   - `task_kill.rs` — a killed Ring 3 spinner ends at a tick, a task blocked in `read` ends without a key, a task looping in a syscall ends with no lock held (five times, nothing leaked); kernel tasks can't be killed, from the kernel or Ring 3; a program killing itself never returns
   - `shell_stretch_session.rs` — the stretch deliverable: `help`, `fetch`, `ps` and refused `kill`s typed into the supervised shell, checked against the kernel's own values, then the shell kills itself, the supervisor reports a kill, nothing leaked, and a new shell comes back to a prompt
   - `shell_malformed_input.rs` — the W7 deliverable: control bytes, invalid UTF-8, a 200-character line, 17 arguments, near-miss names, Ctrl-C, bad `exit` codes and a flood bigger than the input buffer, after which `echo ok` prints `ok`, the transcript matches exactly, nothing faulted, and Ctrl-D exits cleanly
-- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`)
+  - `stability.rs` (opt-in, `cargo test --test stability`) — the W9 deliverable: five minutes of shell sessions under preemption (see "Status"), checking heap, frames, tasks and the fault, kill, exit and dropped-key counters after every shell run, and ending with a summary
+  - `hang.rs` (opt-in) — hangs on purpose, to check the runner's timeout by hand: `SEAL_TEST_TIMEOUT=5 cargo test --test hang` should fail after five seconds with exit status 124
+- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`); `tests/boot_image.rs`: builds the disk image with `--image-only`, boots it headless on QEMU's `pc` and `q35` machines, types `echo`, `help`, `uptime`, `fetch`, `ps` and `exit 3` through QMP's `send-key` (the emulated keyboard, the real interrupt path) and checks the replies on serial, including the supervisor's restart; and the runner's own unit tests (test-binary names and time budgets)
 
 A test binary reports success or failure by writing an exit code to QEMU's `isa-debug-exit` I/O port; `runner` reads QEMU's process exit code and translates it back into something `cargo test` understands.
 

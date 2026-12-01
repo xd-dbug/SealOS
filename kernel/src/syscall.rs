@@ -195,13 +195,14 @@ const _: () = assert!(core::mem::size_of::<SyscallFrame>() % 16 == 0);
 /// `sysretq` the CPU is at CPL 0 on a user stack, and an interrupt would push
 /// its frame there.
 ///
-/// IF=0 masks maskable interrupts only. NMI and `#MC` can still arrive in the
-/// two windows that run at CPL 0 on the user's RSP (entry before `mov rsp`,
-/// exit after `pop rsp`); their handlers run on their own IST stacks
-/// (`gdt::NMI_IST_INDEX`, `MACHINE_CHECK_IST_INDEX`), so nothing is pushed
-/// onto that stack. A hardware `#DB` could too, but has no IST: nothing in
-/// the kernel programs DR7, so only a debugger poking the VM could raise one
-/// there.
+/// IF=0 masks maskable interrupts only. NMI, `#MC` and `#DB` can still
+/// arrive in the two windows that run at CPL 0 on the user's RSP (entry
+/// before `mov rsp`, exit after `pop rsp`); their handlers run on their own
+/// IST stacks (`gdt::NMI_IST_INDEX`, `MACHINE_CHECK_IST_INDEX`,
+/// `DEBUG_IST_INDEX`), so nothing is pushed onto that stack. A `#DB` is the
+/// one a user program could aim there on purpose: `mov ss` holds back its
+/// debug trap until after the next instruction, which can be `syscall`
+/// (see `gdt::DEBUG_IST_INDEX` for why that doesn't happen today).
 ///
 /// Must never be reached by a `syscall` from Ring 0: the stub would reset RSP
 /// to the top of the stack that kernel code is already running on.
