@@ -60,13 +60,14 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   QEMUs can run at once. **Opt-in binaries** (`test = false`, run with `cargo test --test
   <name>`): `stability` (the 5-minute run, #78; `SEAL_STABILITY_MS=<ms>` at build time shortens
   it) and `hang` (`SEAL_TEST_TIMEOUT=5 cargo test --test hang` must fail with 124).
-  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and five
+  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and six
   host-side test files: `tests/user_elf.rs` (checks the
   built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
   editor/parser, `user/src/line.rs` included with `#[path]`), `tests/shell_commands.rs`
   (`user/src/commands.rs`, the same way), `tests/shell_report.rs` (`user/src/abi.rs` and
   `user/src/report.rs`; it declares `abi` at its root because `report.rs` reaches it as
-  `crate::abi`) and `tests/boot_image.rs` (#77: builds the image with
+  `crate::abi`), `tests/draw.rs` (`kernel/src/{color,font,draw}.rs`, the same way; the font is the
+  runner's one dev-dependency) and `tests/boot_image.rs` (#77: builds the image with
   `env!("CARGO_BIN_EXE_runner") --image-only`, boots it headless on QEMU `pc` and `q35` in
   parallel, each with its own image/vars copy under `CARGO_TARGET_TMPDIR` and its QMP socket in
   the system temp dir (a unix socket path must fit ~107 bytes; a deep checkout overflowed it), types
@@ -291,6 +292,18 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   ends lines in `\r\n`. The real kernel's panic handler (`main.rs`) prints to serial first, then
   the screen (W9), so a headless boot (the boot-image test, a VM with `-serial`) shows why it
   stopped instead of just going quiet.
+- **GUI drawing primitives (stretch, milestone 1; nothing in the kernel calls them yet)**:
+  `kernel/src/draw.rs` draws into a `Surface`, a borrowed `&mut [u8]` plus its `Layout` (checked
+  once in `Surface::new`), never the global framebuffer: `fill_rect`, `draw_border`, and
+  `draw_text(area, text, ink, paper)` (one line from `area`'s top-left, cut off at `area`). All
+  take a `color::Color`, clip to the surface and can't panic; positions always come from the
+  *unclipped* rectangle, so something half off screen loses a part and doesn't move. It may use only
+  `core`, `color.rs` and `font.rs` (those two stay free of `crate::` paths), because the host tests
+  compile all three. `ChannelOrder::encode` (`Rgb`/`Bgr`/`Grey` bytes) and `font::glyph` (the one
+  font setup, `?` for a missing character) are shared with the console's `Writer`;
+  `framebuffer::channel_order` maps the bootloader's `PixelFormat`. The kernel is unoptimized, so
+  per-pixel loops are slow: under TCG a full-screen fill is ~8 ms and text ~0.1 ms a character
+  (the console's own `write_pixel` path ~0.16 ms), against a 10 ms tick.
 - **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus
   forty integration test binaries under `kernel/tests/` in the default suite and two opt-in ones
   (`stability`, `hang`; see "Build / run / test"), each with different semantics.

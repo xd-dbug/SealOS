@@ -33,7 +33,7 @@ If something in the code looks unfinished or stubbed, it probably is — this pr
 
 Every subsystem in `kernel/src/` checked line-by-line against the actual repo state and its passing tests, since "done" is easy to over-claim from memory. Organized by the pre-capstone Layer 1–3 scope (bootloader, framebuffer/serial, GDT/IDT, hardware interrupts, physical memory, paging, heap). Each row cites the code/test that backs it — recheck it yourself if it matters for something you're relying on, since this decays the same way the bullets above do. Layer 4+ (kernel-thread scheduling, Ring 3, syscalls, a shell) started 2026-10-05; that work (kernel-thread scheduling in Weeks 1-2, Ring 3 in Week 3, syscalls in Week 4, ELF loading in Week 5, the shell in Weeks 6-7) is described in the bullets above and the "Testing" list below and isn't evaluated in these tables.
 
-Current test suite backing all the "proven" claims below: **141 tests across 42 test binaries** (the `lib` and `main` unit-test binaries plus 40 integration binaries: 133 `#[test_case]`s, and the eight `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of 2026-11-30, plus the opt-in `stability` and `hang` binaries and 59 host tests (`cargo test` at the repo root).
+Current test suite backing all the "proven" claims below: **141 tests across 42 test binaries** (the `lib` and `main` unit-test binaries plus 40 integration binaries: 133 `#[test_case]`s, and the eight `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of 2026-12-03, plus the opt-in `stability` and `hang` binaries and 82 host tests (`cargo test` at the repo root).
 
 **1. Bootloader / boot handoff** — done:
 
@@ -124,6 +124,9 @@ Three independent Cargo projects live in this repo:
         ├── main.rs       # kernel entry point
         ├── lib.rs        # shared init, panic handling, test harness
         ├── framebuffer.rs
+        ├── color.rs      # Color and the text/background blend
+        ├── font.rs       # the one font, shared by the console and draw.rs
+        ├── draw.rs       # clipped rectangles, borders and text for the GUI (not used by the kernel yet; host-tested)
         ├── serial.rs
         ├── gdt.rs
         ├── interrupts.rs
@@ -242,7 +245,7 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `shell_malformed_input.rs` — the W7 deliverable: control bytes, invalid UTF-8, a 200-character line, 17 arguments, near-miss names, Ctrl-C, bad `exit` codes and a flood bigger than the input buffer, after which `echo ok` prints `ok`, the transcript matches exactly, nothing faulted, and Ctrl-D exits cleanly
   - `stability.rs` (opt-in, `cargo test --test stability`) — the W9 deliverable: five minutes of shell sessions under preemption (see "Status"), checking heap, frames, tasks and the fault, kill, exit and dropped-key counters after every shell run, and ending with a summary
   - `hang.rs` (opt-in) — hangs on purpose, to check the runner's timeout by hand: `SEAL_TEST_TIMEOUT=5 cargo test --test hang` should fail after five seconds with exit status 124
-- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`); `tests/boot_image.rs`: builds the disk image with `--image-only`, boots it headless on QEMU's `pc` and `q35` machines, types `echo`, `help`, `uptime`, `fetch`, `ps` and `exit 3` through QMP's `send-key` (the emulated keyboard, the real interrupt path) and checks the replies on serial, including the supervisor's restart; and the runner's own unit tests (test-binary names and time budgets)
+- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`); `tests/draw.rs`: the GUI's drawing primitives (`kernel/src/draw.rs`, with `color.rs` and `font.rs`), checked pixel by pixel against a slow reference, including every way an edge can cut a shape or a letter; `tests/boot_image.rs`: builds the disk image with `--image-only`, boots it headless on QEMU's `pc` and `q35` machines, types `echo`, `help`, `uptime`, `fetch`, `ps` and `exit 3` through QMP's `send-key` (the emulated keyboard, the real interrupt path) and checks the replies on serial, including the supervisor's restart; and the runner's own unit tests (test-binary names and time budgets)
 
 A test binary reports success or failure by writing an exit code to QEMU's `isa-debug-exit` I/O port; `runner` reads QEMU's process exit code and translates it back into something `cargo test` understands.
 
