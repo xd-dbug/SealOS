@@ -58,6 +58,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::abi::{TaskInfo, cpu_brand, name_str};
 use kernel::allocator::used_bytes;
+use kernel::ansi::{Action, Parser};
 use kernel::interrupts::{keyboard_irqs, uptime_ms, user_faults};
 use kernel::memory::frames_in_use;
 use kernel::programs::{SHELL, SHELL_PROMPT};
@@ -479,6 +480,15 @@ impl<'a> Cycle<'a> {
     /// The 22-line report, with the values that can be known compared.
     fn check_fetch(&self, body: &str) {
         let Some(report) = body.strip_prefix("fetch\n") else { self.fail("fetch: no echo", body) };
+        // As the console shows it, without the colour sequences.
+        let mut shown = Text::<2048>::new();
+        let mut parser = Parser::new();
+        for c in report.chars() {
+            if let Action::Draw(c) = parser.feed(c) {
+                shown.write_char(c).expect("Text too small");
+            }
+        }
+        let report = shown.as_str();
         if report.lines().count() != 22 {
             self.fail("fetch: not 22 lines", body);
         }

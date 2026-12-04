@@ -86,6 +86,17 @@ pub const LOGO: &[&str] = &[
     r"                  \-_-_-_-_-",
 ];
 
+/// `fetch`'s colours, as the sequences the kernel's console understands
+/// (`kernel/src/ansi.rs`): cyan for the logo, yellow for the title and the
+/// labels, and `RESET` back to white after each.
+///
+/// They always go around a padded field, never inside it: `{:<width$}` counts
+/// every character, and these take up no room on the screen, so a colour
+/// inside the field would pull the rest of the line left.
+const LOGO_COLOR: &str = "\x1b[36m";
+const LABEL_COLOR: &str = "\x1b[33m";
+const RESET: &str = "\x1b[0m";
+
 /// Columns the logo takes, gap included: its widest line (28) plus 3.
 pub const LOGO_WIDTH: usize = 31;
 
@@ -108,9 +119,11 @@ const INFO_LINES: usize = 10;
 fn info_line(out: &mut impl Write, line: usize, info: &SysInfo, cpu: &str) -> fmt::Result {
     let name = name_str(&info.kernel_name);
     let version = name_str(&info.kernel_version);
-    let label = |out: &mut dyn Write, text: &str| write!(out, "{:<width$}", text, width = LABEL_WIDTH);
+    let label = |out: &mut dyn Write, text: &str| {
+        write!(out, "{LABEL_COLOR}{:<width$}{RESET}", text, width = LABEL_WIDTH)
+    };
     match line {
-        0 => write!(out, "{} {}", name, version),
+        0 => write!(out, "{LABEL_COLOR}{} {}{RESET}", name, version),
         // As long as the title, like neofetch's underline.
         1 => {
             for _ in 0..name.len() + 1 + version.len() {
@@ -168,9 +181,9 @@ pub fn render_fetch(out: &mut impl Write, info: &SysInfo, cpu: &str) -> fmt::Res
         if with_logo {
             let art = LOGO.get(row).copied().unwrap_or("");
             if row < INFO_LINES {
-                write!(out, "{:<width$}", art, width = LOGO_WIDTH)?;
+                write!(out, "{LOGO_COLOR}{:<width$}{RESET}", art, width = LOGO_WIDTH)?;
             } else {
-                out.write_str(art)?;
+                write!(out, "{LOGO_COLOR}{}{RESET}", art)?;
             }
         }
         info_line(out, row, info, cpu)?;

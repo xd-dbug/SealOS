@@ -23,6 +23,7 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use kernel::abi::{TaskInfo, cpu_brand, name_str};
 use kernel::allocator::used_bytes;
+use kernel::ansi::{Action, Parser};
 use kernel::interrupts::user_faults;
 use kernel::memory::frames_in_use;
 use kernel::programs::{SHELL, SHELL_PROMPT};
@@ -151,6 +152,18 @@ const HELP: &str = "built-in commands:\n\
 \x20 kill <id>    end a user task (ids from ps)\n\
 \x20 exit [code]  leave the shell (default code 0)\n";
 
+/// `text` as the console shows it, without its colour sequences.
+fn visible(text: &str) -> Text<2048> {
+    let mut parser = Parser::new();
+    let mut shown = Text::new();
+    for c in text.chars() {
+        if let Action::Draw(c) = parser.feed(c) {
+            shown.write_char(c).expect("Text too small");
+        }
+    }
+    shown
+}
+
 /// The value beside `label` in `fetch`'s output: whatever follows the label
 /// padded to its 11-column field, wherever the logo put it.
 fn fetch_value<'a>(lines: &[&'a str], label: &str) -> &'a str {
@@ -171,6 +184,9 @@ fn check_fetch(text: &str) {
         .strip_prefix("fetch\n")
         .and_then(|rest| rest.strip_suffix(SHELL_PROMPT))
         .unwrap_or_else(|| panic!("fetch: not echo, report, prompt: {:?}", text));
+    assert!(body.contains("\x1b[33mOS "), "fetch is not in colour: {:?}", body);
+    let body = visible(body);
+    let body = body.as_str();
     let mut lines = [""; 32];
     let mut count = 0;
     for line in body.lines() {
