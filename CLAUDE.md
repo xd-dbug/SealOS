@@ -30,7 +30,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   its built-in table and `exit`/`kill` argument rules (W6/W7, both tested on the host);
   `src/abi.rs` holds the `SysInfo`/`TaskInfo` records `SYS_SYSINFO`/`SYS_TASKS` copy out, and the
   kernel compiles that same file as `kernel::abi` via `#[path]` (so it must stay `core`-only with
-  no `crate::` paths); `src/report.rs` is what `fetch`/`ps` print (syscall-free, host-tested);
+  no `crate::` paths); `src/report.rs` is what `fetch`/`ps` print (syscall-free, host-tested; colour
+  sequences go *around* padded fields, never inside, since `{:<width$}` would count them);
   `src/bin/*.rs` are the programs (`hello`, `shell`). `kernel/build.rs` builds it (nested `cargo build
   --release` with its own `--target-dir user/target`, never the kernel's: the outer cargo holds
   that lock) and `kernel/src/programs.rs` embeds the result with `include_bytes!`.
@@ -60,8 +61,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   QEMUs can run at once. **Opt-in binaries** (`test = false`, run with `cargo test --test
   <name>`): `stability` (the 5-minute run, #78; `SEAL_STABILITY_MS=<ms>` at build time shortens
   it) and `hang` (`SEAL_TEST_TIMEOUT=5 cargo test --test hang` must fail with 124).
-  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and five
-  host-side test files: `tests/user_elf.rs` (checks the
+  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and six
+  host-side test files: `tests/ansi.rs` (`kernel/src/ansi.rs` and `color.rs`, via `#[path]`), `tests/user_elf.rs` (checks the
   built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
   editor/parser, `user/src/line.rs` included with `#[path]`), `tests/shell_commands.rs`
   (`user/src/commands.rs`, the same way), `tests/shell_report.rs` (`user/src/abi.rs` and
@@ -71,7 +72,9 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   parallel, each with its own image/vars copy under `CARGO_TARGET_TMPDIR` and its QMP socket in
   the system temp dir (a unix socket path must fit ~107 bytes; a deep checkout overflowed it), types
   through QMP `send-key` (emulated PS/2 keyboard → 8042 → IRQ1), reads the shell's replies from
-  serial (`\r` stripped), and kills QEMU itself; every wait has a deadline; ~5 s).
+  serial (`\r` stripped), checks `fetch`'s colours in a QMP `screendump` (the only test that would
+  catch the framebuffer's red and blue being swapped), and kills QEMU itself; every wait has a
+  deadline; ~5 s).
   For the full exit-code plumbing and how to tell a real test failure apart from a triple fault
   or hang, see the `qemu-test-diagnostician` agent below.
 - Requires a pinned nightly toolchain (`rust-toolchain.toml`: `nightly-2026-07-19`, includes
@@ -239,7 +242,17 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     text line (W7, #65) by copying the framebuffer within itself (`copy_within`, ~3.8 MiB, ~0.8 ms
     under TCG, all with IF=0 since `_print` masks interrupts); nothing clears the screen except
     `init` and the test hook `framebuffer::clear()`. Test hooks: `cursor()`/`columns()`/`rows()`
-    (character cells), `row_fingerprint(row)` (FNV-1a of a text row's pixels), `row_is_blank`.
+    (character cells), `row_fingerprint(row)` (FNV-1a of a text row's pixels), `row_is_blank`,
+    `row_has_color(row, color)` (any pixel exactly that colour; thin glyphs may have none).
+  - Colour: every character goes through `ansi::Parser` (`kernel/src/ansi.rs`), which picks out
+    `ESC [ <number> m`; `color::from_ansi` knows 0 (white) and 31–36, other codes change nothing.
+    Parser and colour live in `Writer`, so a sequence may be split across `SYS_WRITE`s. ESC
+    always restarts a sequence, a broken one ends at the first character that doesn't fit, and the
+    number saturates. `framebuffer::reset_color()` (white, parser back to the start) is called by the
+    supervisor when a program has ended and by the exception handlers before their report, so a
+    program killed in colour doesn't colour the kernel's text or eat its first letter. `write_pixel` uses plain stores on
+    purpose: `copy_from_slice` per pixel made text ~2.7x slower in the unoptimized kernel (now
+    ~0.06 ms a character under TCG, with IF=0).
   - `user/src/bin/shell.rs` (embedded as `programs::SHELL`) — prompt `seal> `, reads through
     `SYS_READ`, echoes what the line editor accepts, built-ins `help`, `echo`, `uptime`, `fetch`,
     `ps`, `kill <id>`, `exit [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
@@ -368,7 +381,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `push_scancode` (set 1 scancodes, the real decoder) become `0x03`/`0x04`/BS/`\n`.
   - `console.rs` — full init, preemption off; #54: the console cursor after text, newline,
     backspace, the rub-out sequence, backspace at column 0 and across a wrapped line, and after
-    a Ring 3 `SYS_WRITE`; #65: a newline and a wrap on the last row scroll by one line (row
+    a Ring 3 `SYS_WRITE`; colour sequences (each colour, split across writes, unsupported and
+    broken ones, `reset_color` after half of one); #65: a newline and a wrap on the last row scroll by one line (row
     fingerprints move up, bottom row blank, cursor stays on the last row), then it calls
     `framebuffer::clear()` so name-ordered tests after it still have rows below them.
   - `syscall_read.rs` — full init, preemption off; #53: kernel, non-canonical, read-only-code,
@@ -403,7 +417,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     programs (the shell, raw fault / panic-exit / clean-exit / slow-fault programs): exit codes
     reported across cycles with heap *and* `memory::frames_in_use()` unchanged, type-ahead
     dropped, a fault followed by a working prompt, the crash-loop guard tripping after three and
-    resetting after a clean exit or a crash past the grace period.
+    resetting after a clean exit or a crash past the grace period, and a program that faults or
+    exits in yellow, mid-sequence, leaving the console white.
   - `shell_malformed_input.rs` — full init, preemption off; the W7 deliverable (#63): control
     bytes, non-ASCII/invalid UTF-8, a 200-character line, 16/17 arguments, near-miss names,
     blank lines, Ctrl-C (also on an overlong line), erasing an overflow, refused `exit` codes and
@@ -424,7 +439,7 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     and frames level, after each.
   - `shell_stretch_session.rs` — full init, preemption off; #71, the stretch deliverable: through
     `Supervisor::run_once`, `help`, `fetch` and `ps` (checked by shape against the kernel's own
-    values and `abi::cpu_brand`), refused `kill`s, then `kill <shell id>`: `Ended::Killed`, heap
+    values and `abi::cpu_brand`, with `fetch`'s colour sequences taken out), refused `kill`s, then `kill <shell id>`: `Ended::Killed`, heap
     and frames back to baseline, and the next run comes back to a prompt.
   - `stability.rs` — opt-in (`cargo test --test stability`), full init, **preemption on**; #78,
     the W9 deliverable: `Supervisor::run_once` cycles until `uptime_ms()` passes 300 000, rotating
