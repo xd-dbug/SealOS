@@ -31,7 +31,6 @@ pub mod programs;
 pub mod input;
 pub mod supervisor;
 pub mod sysinfo;
-pub mod color;
 
 /// The records `SYS_SYSINFO`/`SYS_TASKS` copy out, compiled from the user
 /// crate's own file so the two sides can't disagree on a layout (the file
