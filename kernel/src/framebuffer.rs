@@ -1,20 +1,26 @@
 use crate::color::{BLACK, Color, WHITE, blend};
+use crate::draw::ChannelOrder;
+use crate::font::{glyph, CHAR_HEIGHT, CHAR_WIDTH};
 use bootloader_api::info::{FrameBuffer, FrameBufferInfo, PixelFormat};
 use conquer_once::spin::OnceCell;
 use core::fmt;
-use noto_sans_mono_bitmap::{get_raster, get_raster_width, FontWeight, RasterHeight};
 use spin::Mutex;
-
-const FONT_WEIGHT: FontWeight = FontWeight::Regular;
-const CHAR_RASTER_HEIGHT: RasterHeight = RasterHeight::Size16;
-const CHAR_HEIGHT: usize = CHAR_RASTER_HEIGHT.val();
-const CHAR_WIDTH: usize = get_raster_width(FONT_WEIGHT, CHAR_RASTER_HEIGHT);
 
 static WRITER: OnceCell<Mutex<Writer>> = OnceCell::uninit();
 
+/// The bootloader's pixel format as `draw.rs` spells it. A layout we don't
+/// know is treated as grey: at worst the wrong colour, but readable.
+pub fn channel_order(format: PixelFormat) -> ChannelOrder {
+    match format {
+        PixelFormat::Rgb => ChannelOrder::Rgb,
+        PixelFormat::Bgr => ChannelOrder::Bgr,
+        _ => ChannelOrder::Grey,
+    }
+}
+
 /// Software text console over the pixel framebuffer. Cursor position is in
-/// pixels, not character cells, since glyph size comes from the font constants
-/// above rather than a fixed grid.
+/// pixels, not character cells, since glyph size comes from `font.rs`'s
+/// constants rather than a fixed grid.
 pub struct Writer {
     buffer: &'static mut [u8],
     info: FrameBufferInfo,
@@ -30,21 +36,16 @@ impl Writer {
         if x >= self.info.width || y >= self.info.height {
             return;
         }
-        let r = blend(text.r, bg.r, intensity);
-        let g = blend(text.g, bg.g, intensity);
-        let b = blend(text.b, bg.b, intensity);
+        let color = Color {
+            r: blend(text.r, bg.r, intensity),
+            g: blend(text.g, bg.g, intensity),
+            b: blend(text.b, bg.b, intensity),
+        };
+        let pixel = channel_order(self.info.pixel_format).encode(color);
 
-        let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
-        let pixel_bytes = &mut self.buffer[byte_offset..byte_offset + self.info.bytes_per_pixel];
-        match self.info.pixel_format {
-            PixelFormat::Rgb => pixel_bytes[..3].copy_from_slice(&[r, g, b]),
-            PixelFormat::Bgr => pixel_bytes[..3].copy_from_slice(&[b, g, r]),
-            // `U8` is one grey byte per pixel, and a layout we don't know
-            // gets the same. The weights are how bright each channel looks
-            // (green most, blue least); they add up to 14, so grey stays
-            // exactly itself. u16 because the sum reaches 14 * 255.
-            _ => pixel_bytes[0] = ((3 * r as u16 + 10 * g as u16 + b as u16) / 14) as u8,
-        }
+        let bytes_per_pixel = self.info.bytes_per_pixel;
+        let byte_offset = (y * self.info.stride + x) * bytes_per_pixel;
+        self.buffer[byte_offset..byte_offset + bytes_per_pixel].copy_from_slice(&pixel[..bytes_per_pixel]);
     }
 
     /// Blanks the whole framebuffer and resets the cursor to the top row.
@@ -143,9 +144,7 @@ impl Writer {
                 if self.x + CHAR_WIDTH > self.info.width {
                     self.newline();
                 }
-                let glyph = get_raster(c, FONT_WEIGHT, CHAR_RASTER_HEIGHT)
-                    .unwrap_or_else(|| get_raster('?', FONT_WEIGHT, CHAR_RASTER_HEIGHT).unwrap());
-                for (row_i, row) in glyph.raster().iter().enumerate() {
+                for (row_i, row) in glyph(c).iter().enumerate() {
                     for (col_i, intensity) in row.iter().enumerate() {
                         self.write_pixel(self.x + col_i, self.y + row_i, *intensity, WHITE, BLACK);
                     }
