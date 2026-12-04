@@ -1,3 +1,4 @@
+use crate::color::{BLACK, Color, WHITE, blend};
 use bootloader_api::info::{FrameBuffer, FrameBufferInfo, PixelFormat};
 use conquer_once::spin::OnceCell;
 use core::fmt;
@@ -22,26 +23,27 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Writes one grayscale pixel, translating `intensity` into the buffer's
-    /// actual pixel format (RGB/BGR replicate it across channels; out-of-bounds is a no-op).
-    fn write_pixel(&mut self, x: usize, y: usize, intensity: u8) {
+    /// Writes one glyph pixel: `text` over `bg`, by `intensity` (how much of
+    /// the pixel the glyph covers), in the byte order the buffer actually
+    /// uses. Out-of-bounds is a no-op.
+    fn write_pixel(&mut self, x: usize, y: usize, intensity: u8, text: Color, bg: Color) {
         if x >= self.info.width || y >= self.info.height {
             return;
         }
+        let r = blend(text.r, bg.r, intensity);
+        let g = blend(text.g, bg.g, intensity);
+        let b = blend(text.b, bg.b, intensity);
+
         let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
         let pixel_bytes = &mut self.buffer[byte_offset..byte_offset + self.info.bytes_per_pixel];
         match self.info.pixel_format {
-            PixelFormat::Rgb | PixelFormat::Bgr => {
-                pixel_bytes[0] = intensity;
-                pixel_bytes[1] = intensity;
-                pixel_bytes[2] = intensity;
-            }
-            PixelFormat::U8 => {
-                pixel_bytes[0] = intensity;
-            }
-            _ => {
-                pixel_bytes[0] = intensity;
-            }
+            PixelFormat::Rgb => pixel_bytes[..3].copy_from_slice(&[r, g, b]),
+            PixelFormat::Bgr => pixel_bytes[..3].copy_from_slice(&[b, g, r]),
+            // `U8` is one grey byte per pixel, and a layout we don't know
+            // gets the same. The weights are how bright each channel looks
+            // (green most, blue least); they add up to 14, so grey stays
+            // exactly itself. u16 because the sum reaches 14 * 255.
+            _ => pixel_bytes[0] = ((3 * r as u16 + 10 * g as u16 + b as u16) / 14) as u8,
         }
     }
 
@@ -145,7 +147,7 @@ impl Writer {
                     .unwrap_or_else(|| get_raster('?', FONT_WEIGHT, CHAR_RASTER_HEIGHT).unwrap());
                 for (row_i, row) in glyph.raster().iter().enumerate() {
                     for (col_i, intensity) in row.iter().enumerate() {
-                        self.write_pixel(self.x + col_i, self.y + row_i, *intensity);
+                        self.write_pixel(self.x + col_i, self.y + row_i, *intensity, WHITE, BLACK);
                     }
                 }
                 self.x += CHAR_WIDTH;
