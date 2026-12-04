@@ -1,4 +1,5 @@
-use crate::color::{BLACK, Color, WHITE, blend};
+use crate::ansi::{Action, Parser};
+use crate::color::{BLACK, Color, WHITE, from_ansi, mix};
 use bootloader_api::info::{FrameBuffer, FrameBufferInfo, PixelFormat};
 use conquer_once::spin::OnceCell;
 use core::fmt;
@@ -20,30 +21,45 @@ pub struct Writer {
     info: FrameBufferInfo,
     x: usize,
     y: usize,
+    /// Kept between writes, because a program may send one colour sequence in
+    /// several `SYS_WRITE`s.
+    parser: Parser,
+    /// What text is drawn in, until a sequence changes it.
+    color: Color,
+}
+
+/// `color` in the byte order of `format`. A greyscale screen uses only the
+/// first byte.
+fn pixel_bytes(format: PixelFormat, color: Color) -> [u8; 3] {
+    let Color { r, g, b } = color;
+    match format {
+        PixelFormat::Rgb => [r, g, b],
+        PixelFormat::Bgr => [b, g, r],
+        // `U8` is one grey byte per pixel, and a layout we don't know gets
+        // the same grey in every byte. The weights are how bright each
+        // channel looks (green most, blue least); they add up to 14, so grey
+        // stays exactly itself. u16 because the sum reaches 14 * 255.
+        _ => [((3 * r as u16 + 10 * g as u16 + b as u16) / 14) as u8; 3],
+    }
 }
 
 impl Writer {
-    /// Writes one glyph pixel: `text` over `bg`, by `intensity` (how much of
-    /// the pixel the glyph covers), in the byte order the buffer actually
-    /// uses. Out-of-bounds is a no-op.
-    fn write_pixel(&mut self, x: usize, y: usize, intensity: u8, text: Color, bg: Color) {
+    /// Writes one pixel, already in the buffer's byte order (`pixel_bytes`).
+    /// Out-of-bounds is a no-op.
+    ///
+    /// Plain stores, not `copy_from_slice`: the kernel is built unoptimized,
+    /// where that is several calls and a `memcpy` for three bytes, and made
+    /// all text about three times slower to draw (with interrupts off).
+    fn write_pixel(&mut self, x: usize, y: usize, bytes: [u8; 3]) {
         if x >= self.info.width || y >= self.info.height {
             return;
         }
-        let r = blend(text.r, bg.r, intensity);
-        let g = blend(text.g, bg.g, intensity);
-        let b = blend(text.b, bg.b, intensity);
-
-        let byte_offset = (y * self.info.stride + x) * self.info.bytes_per_pixel;
-        let pixel_bytes = &mut self.buffer[byte_offset..byte_offset + self.info.bytes_per_pixel];
-        match self.info.pixel_format {
-            PixelFormat::Rgb => pixel_bytes[..3].copy_from_slice(&[r, g, b]),
-            PixelFormat::Bgr => pixel_bytes[..3].copy_from_slice(&[b, g, r]),
-            // `U8` is one grey byte per pixel, and a layout we don't know
-            // gets the same. The weights are how bright each channel looks
-            // (green most, blue least); they add up to 14, so grey stays
-            // exactly itself. u16 because the sum reaches 14 * 255.
-            _ => pixel_bytes[0] = ((3 * r as u16 + 10 * g as u16 + b as u16) / 14) as u8,
+        let start = (y * self.info.stride + x) * self.info.bytes_per_pixel;
+        let pixel = &mut self.buffer[start..start + self.info.bytes_per_pixel];
+        pixel[0] = bytes[0];
+        if pixel.len() >= 3 {
+            pixel[1] = bytes[1];
+            pixel[2] = bytes[2];
         }
     }
 
@@ -133,8 +149,23 @@ impl Writer {
         (self.x / CHAR_WIDTH, self.y / CHAR_HEIGHT)
     }
 
-    /// Renders one character's glyph at the cursor, wrapping/advancing as needed.
+    /// Takes one character of output: text is drawn, and a colour sequence
+    /// changes `color` without drawing anything. An unsupported colour code
+    /// is ignored.
     pub fn write_char(&mut self, c: char) {
+        match self.parser.feed(c) {
+            Action::Draw(c) => self.draw_char(c),
+            Action::Nothing => {}
+            Action::SetColor(code) => {
+                if let Some(color) = from_ansi(code) {
+                    self.color = color;
+                }
+            }
+        }
+    }
+
+    /// Renders one character's glyph at the cursor, wrapping/advancing as needed.
+    fn draw_char(&mut self, c: char) {
         match c {
             '\n' => self.newline(),
             '\r' => {}
@@ -145,9 +176,19 @@ impl Writer {
                 }
                 let glyph = get_raster(c, FONT_WEIGHT, CHAR_RASTER_HEIGHT)
                     .unwrap_or_else(|| get_raster('?', FONT_WEIGHT, CHAR_RASTER_HEIGHT).unwrap());
+                // Most of a glyph's pixels are all background or all text, so
+                // those two are worked out once, and only its edges are mixed.
+                let format = self.info.pixel_format;
+                let background = pixel_bytes(format, BLACK);
+                let solid = pixel_bytes(format, self.color);
                 for (row_i, row) in glyph.raster().iter().enumerate() {
                     for (col_i, intensity) in row.iter().enumerate() {
-                        self.write_pixel(self.x + col_i, self.y + row_i, *intensity, WHITE, BLACK);
+                        let bytes = match *intensity {
+                            0 => background,
+                            u8::MAX => solid,
+                            edge => pixel_bytes(format, mix(self.color, BLACK, edge)),
+                        };
+                        self.write_pixel(self.x + col_i, self.y + row_i, bytes);
                     }
                 }
                 self.x += CHAR_WIDTH;
@@ -175,6 +216,8 @@ pub fn init(framebuffer: &'static mut FrameBuffer) {
         info,
         x: 0,
         y: 0,
+        parser: Parser::new(),
+        color: WHITE,
     };
     writer.clear();
     WRITER.init_once(|| Mutex::new(writer));
@@ -213,6 +256,22 @@ pub fn clear() {
             let mut writer = writer.lock();
             writer.clear();
             writer.x = 0;
+        });
+    }
+}
+
+/// Back to white text, and out of any half-sent colour sequence. For when a
+/// program ends: it may have been killed in the middle of either, and the
+/// next text on the screen isn't its own. Without the parser's reset, `ESC[3`
+/// followed by the kernel's `shell was ended` would lose the `s`.
+pub fn reset_color() {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    if let Some(writer) = WRITER.get() {
+        without_interrupts(|| {
+            let mut writer = writer.lock();
+            writer.color = WHITE;
+            writer.parser = Parser::new();
         });
     }
 }
@@ -278,6 +337,24 @@ pub fn row_is_blank(row: usize) -> Option<bool> {
 
     WRITER.get().and_then(|writer| {
         without_interrupts(|| writer.lock().row(row).map(|bytes| bytes.iter().all(|&b| b == 0)))
+    })
+}
+
+/// Whether any pixel of text row `row` is exactly `color`, or `None` as for
+/// `row_fingerprint`. A letter's strokes have pixels it covers completely,
+/// and those are exactly the colour it was drawn in.
+pub fn row_has_color(row: usize, color: Color) -> Option<bool> {
+    use x86_64::instructions::interrupts::without_interrupts;
+
+    WRITER.get().and_then(|writer| {
+        without_interrupts(|| {
+            let writer = writer.lock();
+            let bytes = pixel_bytes(writer.info.pixel_format, color);
+            let used = writer.info.bytes_per_pixel.min(bytes.len());
+            writer.row(row).map(|pixels| {
+                pixels.chunks_exact(writer.info.bytes_per_pixel).any(|pixel| pixel[..used] == bytes[..used])
+            })
+        })
     })
 }
 

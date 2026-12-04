@@ -329,8 +329,9 @@ pub fn set_write_tap(tap: Option<fn(&[u8])>) {
 ///
 /// The framebuffer lock is one an exception handler may take, so it is held
 /// with IF=0: `print!` (`framebuffer::_print`) does that itself. The console
-/// understands `\n` and backspace (`\x08`, cursor back one cell); anything
-/// else without a glyph draws as `?`.
+/// understands `\n`, backspace (`\x08`, cursor back one cell) and colour
+/// sequences (`ansi.rs`); anything else without a glyph draws as `?`. Serial
+/// gets every byte as it is, so a terminal there shows the same colours.
 ///
 /// SMAP is off (design-review item 26), so the kernel can read the bytes
 /// directly. With SMAP on, the read would be bracketed by `stac`/`clac`

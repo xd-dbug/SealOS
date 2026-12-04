@@ -145,6 +145,9 @@ impl Supervisor {
         // Its stack, not yet freed if it died while we were in `idle`
         // rather than in a `yield_now` (which reaps on the way out).
         crate::scheduler::reap();
+        // Before the report, not just before the next start: what follows is
+        // the kernel's text, whatever colour the program was printing in.
+        crate::framebuffer::reset_color();
 
         // A user task only ends through `SYS_EXIT`, `kill`, or a fault.
         let ended = if user_exits() != exits {
