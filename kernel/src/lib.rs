@@ -17,6 +17,7 @@ use spin::Mutex;
 
 pub mod allocator;
 pub mod framebuffer;
+pub mod draw;
 pub mod interrupts;
 pub mod serial;
 pub mod gdt;
