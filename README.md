@@ -7,6 +7,7 @@ A hobby x86_64 kernel written in Rust, built as pre-capstone / capstone (PRO390)
 **Working right now:**
 - Boots via UEFI (OVMF firmware) in QEMU to a graphical framebuffer
 - Text output to the framebuffer (`println!`/`print!`) via software-rendered glyphs — not legacy VGA text mode, which isn't available under UEFI/GOP boot (see `docs/superpowers/specs/2026-07-09-vga-text-mode-design.md` for why)
+- Colour on that console: programs send ANSI sequences (`ESC[33m` for yellow, `ESC[0m` back to white; six colours), which `kernel/src/ansi.rs` picks out of the text one character at a time. `fetch` uses them for its logo and labels. When a program ends, however it ends, the kernel sets the console back to white
 - Serial output over COM1 (`serial_println!`/`serial_print!`) via `uart_16550`
 - GDT with kernel and user (Ring 3) segments in `sysret` order, dedicated Interrupt Stack Table (IST) stacks for double faults, NMI and machine checks, and a per-task TSS RSP0 updated on every task switch
 - IDT with a handler for every CPU exception vector (Ring 3 faults kill the task, Ring 0 faults panic; the per-vector policy is a table in `kernel/src/interrupts.rs`), plus timer (IRQ0, PIT at 100 Hz), keyboard (IRQ1) and spurious-IRQ7 handlers behind remapped PICs
@@ -33,7 +34,7 @@ If something in the code looks unfinished or stubbed, it probably is — this pr
 
 Every subsystem in `kernel/src/` checked line-by-line against the actual repo state and its passing tests, since "done" is easy to over-claim from memory. Organized by the pre-capstone Layer 1–3 scope (bootloader, framebuffer/serial, GDT/IDT, hardware interrupts, physical memory, paging, heap). Each row cites the code/test that backs it — recheck it yourself if it matters for something you're relying on, since this decays the same way the bullets above do. Layer 4+ (kernel-thread scheduling, Ring 3, syscalls, a shell) started 2026-10-05; that work (kernel-thread scheduling in Weeks 1-2, Ring 3 in Week 3, syscalls in Week 4, ELF loading in Week 5, the shell in Weeks 6-7) is described in the bullets above and the "Testing" list below and isn't evaluated in these tables.
 
-Current test suite backing all the "proven" claims below: **141 tests across 42 test binaries** (the `lib` and `main` unit-test binaries plus 40 integration binaries: 133 `#[test_case]`s, and the eight `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of 2026-11-30, plus the opt-in `stability` and `hang` binaries and 59 host tests (`cargo test` at the repo root).
+Current test suite backing all the "proven" claims below: **146 tests across 42 test binaries** (the `lib` and `main` unit-test binaries plus 40 integration binaries: 138 `#[test_case]`s, and the eight `harness = false` binaries counting one each) (`cargo test` from `kernel/`), all passing as of 2026-12-03, plus the opt-in `stability` and `hang` binaries and 69 host tests (`cargo test` at the repo root).
 
 **1. Bootloader / boot handoff** — done:
 
@@ -123,7 +124,9 @@ Three independent Cargo projects live in this repo:
     └── src/
         ├── main.rs       # kernel entry point
         ├── lib.rs        # shared init, panic handling, test harness
-        ├── framebuffer.rs
+        ├── framebuffer.rs # the text console: glyphs, scrolling, current colour
+        ├── ansi.rs       # finds colour sequences in the console's output (host-tested)
+        ├── color.rs      # Color, the ANSI colour table, mixing text with its background (host-tested)
         ├── serial.rs
         ├── gdt.rs
         ├── interrupts.rs
@@ -227,14 +230,14 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `elf_loader.rs` — ELF segments are mapped with permissions from `p_flags`, file bytes copied, `.bss` zeroed, and a reload reuses exactly the previous frames
   - `elf_exec.rs` — the W5 deliverable: the embedded `hello` ELF runs at Ring 3, checks its own `.data`/`.bss`, and exits cleanly; a corrupted copy is rejected before anything is mapped
   - `input_buffer.rs` — the keyboard buffer keeps order across wraparound, never returns a stale byte, drops the newest key when full, and maps keys to terminal bytes (Ctrl+C/Ctrl+D as control bytes, through the real scancode decoder)
-  - `console.rs` — the console cursor after text, newline, backspace (also at column 0), and after a Ring 3 `write`; output past the last row scrolls up one line instead of clearing
+  - `console.rs` — the console cursor after text, newline, backspace (also at column 0), and after a Ring 3 `write`; output past the last row scrolls up one line instead of clearing; colour sequences colour the text after them, also when split or broken
   - `syscall_read.rs` — `read` fills a writable user buffer, returns short when less is buffered, blocks until input arrives, and rejects kernel, non-canonical, read-only and straddling buffers without consuming input
   - `shell_session.rs` — the W6 deliverable: scripted keystrokes drive the embedded shell and the transcript of everything it writes (echo and backspace included) matches exactly; `exit 7` ends it cleanly
   - `user_exceptions.rs` — Ring 3 `#DE`, `#UD`, `#DB` (also with TF set into `syscall`, with and without `mov ss`), a Ring 3 `int3` (a `#GP`) and a non-canonical stack push each kill only their task, through the right handler, while a kernel task keeps running
   - `kernel_invalid_opcode.rs` — the same kind of exception from Ring 0 still panics
   - `kernel_debug_ist.rs` — a `#DB` with a wrecked stack pointer still reaches its handler, because it runs on its own interrupt stack
   - `keyboard_irq.rs` — keys typed through the 8042 controller arrive through the real IRQ1 handler, one interrupt per scancode (see the keyboard row above)
-  - `shell_restart.rs` — the supervisor restarts the shell after exits and faults without leaking heap or frames, drops type-ahead, and stops after three quick crashes in a row
+  - `shell_restart.rs` — the supervisor restarts the shell after exits and faults without leaking heap or frames, drops type-ahead, stops after three quick crashes in a row, and sets the console back to white after a program that ended in colour
   - `syscall_sysinfo.rs` — `sysinfo` reports exactly the kernel's own heap, frame, screen and task numbers, and rejects bad pointers and wrong lengths without writing anything
   - `syscall_tasks.rs` — `tasks` lists every live task with the right id, kind, state and name (the caller first), counts what didn't fit a short buffer, rejects bad buffers; ticks are charged to whichever task was running
   - `task_kill.rs` — a killed Ring 3 spinner ends at a tick, a task blocked in `read` ends without a key, a task looping in a syscall ends with no lock held (five times, nothing leaked); kernel tasks can't be killed, from the kernel or Ring 3; a program killing itself never returns
@@ -242,7 +245,7 @@ Tests run inside the actual kernel environment rather than on the host, since mo
   - `shell_malformed_input.rs` — the W7 deliverable: control bytes, invalid UTF-8, a 200-character line, 17 arguments, near-miss names, Ctrl-C, bad `exit` codes and a flood bigger than the input buffer, after which `echo ok` prints `ok`, the transcript matches exactly, nothing faulted, and Ctrl-D exits cleanly
   - `stability.rs` (opt-in, `cargo test --test stability`) — the W9 deliverable: five minutes of shell sessions under preemption (see "Status"), checking heap, frames, tasks and the fault, kill, exit and dropped-key counters after every shell run, and ending with a summary
   - `hang.rs` (opt-in) — hangs on purpose, to check the runner's timeout by hand: `SEAL_TEST_TIMEOUT=5 cargo test --test hang` should fail after five seconds with exit status 124
-- **Host tests** (`cargo test` from the repo root) — `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`); `tests/boot_image.rs`: builds the disk image with `--image-only`, boots it headless on QEMU's `pc` and `q35` machines, types `echo`, `help`, `uptime`, `fetch`, `ps` and `exit 3` through QMP's `send-key` (the emulated keyboard, the real interrupt path) and checks the replies on serial, including the supervisor's restart; and the runner's own unit tests (test-binary names and time budgets)
+- **Host tests** (`cargo test` from the repo root) — `tests/ansi.rs`: the console's colour sequence parser and colour mixing (`kernel/src/ansi.rs`, `color.rs`); `tests/user_elf.rs`: `readelf` confirms each built user program is a static x86_64 `ET_EXEC` with W^X segments in the user half; `tests/shell_line.rs`: the shell's line editor and parser (`user/src/line.rs`), compiled for the host, including every byte value in every editor state; `tests/shell_commands.rs`: built-in lookup and the `exit`/`kill` argument rules (`user/src/commands.rs`); `tests/shell_report.rs`: the shared records (`user/src/abi.rs`) and the exact `fetch`/`ps` output (`user/src/report.rs`); `tests/boot_image.rs`: builds the disk image with `--image-only`, boots it headless on QEMU's `pc` and `q35` machines, types `echo`, `help`, `uptime`, `fetch`, `ps` and `exit 3` through QMP's `send-key` (the emulated keyboard, the real interrupt path) and checks the replies on serial, including the supervisor's restart, and `fetch`'s colours in a screenshot; and the runner's own unit tests (test-binary names and time budgets)
 
 A test binary reports success or failure by writing an exit code to QEMU's `isa-debug-exit` I/O port; `runner` reads QEMU's process exit code and translates it back into something `cargo test` understands.
 

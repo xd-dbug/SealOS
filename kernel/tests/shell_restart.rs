@@ -21,6 +21,8 @@ use bootloader_api::BootInfo;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel::allocator::used_bytes;
+use kernel::color::{WHITE, from_ansi};
+use kernel::framebuffer::{clear, cursor, row_has_color};
 use kernel::interrupts::{last_user_fault, user_faults};
 use kernel::memory::frames_in_use;
 use kernel::programs::SHELL;
@@ -102,10 +104,45 @@ user_program!(
     "
 );
 
+// Writes a yellow line, then half of another sequence, then `#UD`: a program
+// killed in the middle of printing in colour. (`\\033` is ESC.)
+user_program!(
+    color_fault_program,
+    "
+    mov eax, 1
+    lea rdi, [rip + 3f]
+    mov esi, 13
+    syscall
+    ud2
+3:
+    .ascii \"\\033[33mseal\\n\\033[3\"
+    "
+);
+
+// The same output, then a clean exit: no fault handler runs, so only the
+// supervisor can put the console right.
+user_program!(
+    color_exit_program,
+    "
+    mov eax, 1
+    lea rdi, [rip + 3f]
+    mov esi, 13
+    syscall
+    mov eax, 2
+    xor edi, edi
+    syscall
+    ud2
+3:
+    .ascii \"\\033[33mseal\\n\\033[3\"
+    "
+);
+
 #[derive(Clone, Copy, Debug)]
 enum Program {
     Shell,
     Fault,
+    ColorFault,
+    ColorExit,
     PanicExit,
     CleanExit,
     SlowFault,
@@ -131,6 +168,8 @@ fn spawn_planned() -> Result<TaskId, SpawnUserError> {
     match program {
         Program::Shell => spawn_user_elf(SHELL),
         Program::Fault => spawn_user(fault_program()),
+        Program::ColorFault => spawn_user(color_fault_program()),
+        Program::ColorExit => spawn_user(color_exit_program()),
         Program::PanicExit => spawn_user(panic_exit_program()),
         Program::CleanExit => spawn_user(clean_exit_program()),
         Program::SlowFault => spawn_user(slow_fault_program()),
@@ -253,6 +292,37 @@ fn a_faulting_program_comes_back_to_a_prompt() {
 
     assert_eq!(shell.run_once(typing(b"exit 5\n")).unwrap(), Ended::Exited(5));
     assert_transcript("seal> exit 5\n", "the shell after the fault");
+}
+
+/// A program that ends while printing in yellow, halfway through another
+/// sequence, leaves neither behind: the kernel's messages about it and the
+/// next shell are white, whether it was killed by a fault or just exited.
+#[test_case]
+fn a_program_that_ends_in_color_leaves_the_console_white() {
+    let yellow = from_ansi(33).unwrap();
+    let mut shell = Supervisor::new("shell", spawn_planned);
+    plan(&[Program::ColorFault, Program::Shell, Program::ColorExit, Program::Shell]);
+    for ended in [Ended::Faulted, Ended::Exited(0)] {
+        // Rows are counted from the top, so nothing may scroll.
+        clear();
+        assert_eq!(shell.run_once(waiting()).unwrap(), ended);
+        assert_transcript("\x1b[33mseal\n\x1b[3", "the program in colour");
+        assert_eq!(shell.run_once(typing(b"exit 4\n")).unwrap(), Ended::Exited(4));
+        assert_transcript("seal> exit 4\n", "the shell after it");
+
+        let end = cursor().unwrap().1;
+        assert!(row_has_color(0, yellow).unwrap(), "{:?}: the program's own line is not yellow", ended);
+        // At least the report on the program, the shell's line and its report.
+        assert!(end >= 4, "{:?}: fewer lines than expected: {}", ended, end);
+        for row in 1..end {
+            assert!(!row_has_color(row, yellow).unwrap(), "{:?}: row {} is yellow", ended, row);
+        }
+        // White only for the shell's line and the report on it: a fault's report has lines like
+        // `),`, too thin to have a pixel of exactly any colour.
+        for row in [end - 2, end - 1] {
+            assert!(row_has_color(row, WHITE).unwrap(), "{:?}: row {} is not white", ended, row);
+        }
+    }
 }
 
 /// `MAX_QUICK_CRASHES` crashes in a row on startup stop the restarts, and a

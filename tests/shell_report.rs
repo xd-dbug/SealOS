@@ -2,7 +2,8 @@
 //! `fetch` and `ps` print from them (`user/src/report.rs`). Both are
 //! included with `#[path]`, as `shell_line.rs` does `line.rs`. `abi` is
 //! declared at this crate's root because `report.rs` reaches it as
-//! `crate::abi`, the same path it has inside the user crate.
+//! `crate::abi`, the same path it has inside the user crate. `fetch`'s colours
+//! are read back with the console's own parser, the kernel's `ansi.rs`.
 
 #[path = "../user/src/abi.rs"]
 #[allow(dead_code)]
@@ -12,11 +13,15 @@ mod abi;
 #[allow(dead_code)]
 mod report;
 
+#[path = "../kernel/src/ansi.rs"]
+mod ansi;
+
 use abi::{
     NAME_LEN, SYSINFO_SIZE, SysInfo, TASK_INFO_SIZE, TaskInfo, TaskKind, TaskRunState, cpu_brand, name_field,
     name_str,
 };
-use report::{Bytes, LOGO, LOGO_WIDTH, Uptime, WIDE_COLUMNS, render_fetch, render_tasks};
+use ansi::{Action, Parser};
+use report::{Bytes, LABEL_WIDTH, LOGO, LOGO_WIDTH, Uptime, WIDE_COLUMNS, render_fetch, render_tasks};
 
 /// The kernel tests' Ring 3 programs pass these sizes as literals (asm
 /// can't name a Rust constant), so a change here must move those too.
@@ -138,10 +143,58 @@ fn sample_info(columns: u64) -> SysInfo {
     }
 }
 
-fn fetch_text(info: &SysInfo, cpu: &str) -> String {
+/// `fetch`'s output as the console shows it: each line's characters with the
+/// colour code they are drawn in (0 is white).
+fn fetch_cells(info: &SysInfo, cpu: &str) -> Vec<Vec<(char, u16)>> {
     let mut out = String::new();
     render_fetch(&mut out, info, cpu).unwrap();
-    out
+    assert!(out.ends_with('\n'));
+    let mut parser = Parser::new();
+    let mut code = 0;
+    let mut lines = vec![Vec::new()];
+    for c in out.chars() {
+        match parser.feed(c) {
+            Action::Draw('\n') => lines.push(Vec::new()),
+            Action::Draw(c) => lines.last_mut().unwrap().push((c, code)),
+            Action::SetColor(new) => code = new,
+            Action::Nothing => {}
+        }
+    }
+    assert_eq!(code, 0, "fetch left the console in colour {code}");
+    // After the last newline.
+    assert_eq!(lines.pop(), Some(Vec::new()));
+    lines
+}
+
+/// The same without the colours: what the layout tests compare.
+fn fetch_text(info: &SysInfo, cpu: &str) -> String {
+    let line = |cells: &Vec<(char, u16)>| cells.iter().map(|(c, _)| *c).chain(['\n']).collect::<String>();
+    fetch_cells(info, cpu).iter().map(line).collect()
+}
+
+const YELLOW: u16 = 33;
+const CYAN: u16 = 36;
+
+/// The logo is cyan, the title and the labels yellow, and the values white.
+/// Spaces are left out: they show no colour.
+#[test]
+fn fetch_colors_the_logo_the_title_and_the_labels() {
+    for columns in [40, WIDE_COLUMNS] {
+        let info_column = if columns < WIDE_COLUMNS { 0 } else { LOGO_WIDTH };
+        for (i, line) in fetch_cells(&sample_info(columns as u64), "Test CPU").iter().enumerate() {
+            for (column, (c, code)) in line.iter().enumerate().filter(|(_, (c, _))| *c != ' ') {
+                let expected = match (i, column.checked_sub(info_column)) {
+                    (_, None) => CYAN,
+                    (0, _) => YELLOW,
+                    (1, _) => 0,
+                    (2..=9, Some(at)) if at < LABEL_WIDTH => YELLOW,
+                    (2..=9, _) => 0,
+                    _ => panic!("line {i}: {c:?} past the logo, below the info"),
+                };
+                assert_eq!(*code, expected, "{columns} columns, line {i}, column {column}, {c:?}");
+            }
+        }
+    }
 }
 
 #[test]

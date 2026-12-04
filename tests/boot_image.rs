@@ -9,6 +9,10 @@
 //! through the 8042 and IRQ1 like a real keyboard's, translation and all. What comes back is
 //! read from serial, where the shell's `SYS_WRITE` goes as well as to the screen.
 //!
+//! The screen itself is looked at once, after `fetch`, through QMP's `screendump`: QEMU
+//! knows its display's pixel format independently of the kernel, so this is the one test
+//! that would catch red and blue being swapped.
+//!
 //! The real kernel never writes to isa-debug-exit, so the test decides when it is done and
 //! kills QEMU itself (`Vm`'s `Drop`). Every wait has a deadline: a boot that breaks fails the
 //! test with what serial showed so far, rather than hanging it.
@@ -19,6 +23,13 @@
 #[path = "../src/ovmf.rs"]
 mod ovmf;
 
+#[path = "../kernel/src/ansi.rs"]
+mod ansi;
+#[path = "../kernel/src/color.rs"]
+#[allow(dead_code)]
+mod color;
+
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -27,6 +38,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use ansi::{Action, Parser};
+use color::{Color, from_ansi};
 
 const RUNNER: &str = env!("CARGO_BIN_EXE_runner");
 /// Cargo's scratch directory for integration tests (`target/tmp`).
@@ -76,6 +90,8 @@ struct Vm {
     qmp_reader: BufReader<UnixStream>,
     /// Removed again on drop.
     socket: PathBuf,
+    /// This VM's own files.
+    dir: PathBuf,
 }
 
 impl Vm {
@@ -145,7 +161,7 @@ impl Vm {
         };
         qmp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let qmp_reader = BufReader::new(qmp.try_clone().unwrap());
-        let mut vm = Vm { machine, child, serial, seen: 0, qmp, qmp_reader, socket };
+        let mut vm = Vm { machine, child, serial, seen: 0, qmp, qmp_reader, socket, dir };
         // A greeting, then commands are refused until capabilities are negotiated.
         vm.qmp_line();
         vm.qmp_command(r#"{"execute": "qmp_capabilities"}"#);
@@ -231,6 +247,37 @@ impl Vm {
         self.wait_for(&format!("{line}\n"), COMMAND_DEADLINE);
         self.wait_for(PROMPT, COMMAND_DEADLINE)
     }
+
+    /// The colours on the screen now, with how many pixels have each.
+    fn screen_colors(&mut self) -> HashMap<[u8; 3], usize> {
+        let file = self.dir.join("screen.ppm");
+        self.qmp_command(&format!(
+            r#"{{"execute": "screendump", "arguments": {{"filename": "{}"}}}}"#,
+            file.display()
+        ));
+        // `P6`, the size and the largest value on three lines, then R, G, B bytes.
+        let dump = fs::read(&file).expect("reading the screen dump");
+        let mut parts = dump.splitn(4, |&byte| byte == b'\n');
+        assert_eq!(parts.next(), Some(&b"P6"[..]), "not a PPM file");
+        let (_size, max) = (parts.next(), parts.next());
+        assert_eq!(max, Some(&b"255"[..]), "not one byte per channel");
+        let mut colors = HashMap::new();
+        for pixel in parts.next().expect("no pixels").chunks_exact(3) {
+            *colors.entry([pixel[0], pixel[1], pixel[2]]).or_insert(0) += 1;
+        }
+        colors
+    }
+}
+
+/// `text` as the console shows it, without its colour sequences.
+fn visible(text: &str) -> String {
+    let mut parser = Parser::new();
+    text.chars()
+        .filter_map(|c| match parser.feed(c) {
+            Action::Draw(c) => Some(c),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Drop for Vm {
@@ -286,12 +333,23 @@ fn shell_session(machine: &'static str) {
         .unwrap_or_else(|| panic!("{machine}: uptime: {uptime:?}"));
     assert!(seconds > 0.0, "{machine}: uptime {seconds}");
 
-    let fetch = vm.run("fetch");
+    let fetch = visible(&vm.run("fetch"));
     for field in ["OS         seal_os x86_64", "Kernel     seal_os 0.1.0", "CPU        ", "Memory     ", "Heap       "] {
         assert!(fetch.contains(field), "{machine}: fetch lacks {field:?}: {fetch}");
     }
     // `kernel_main` runs nothing but the idle task and the shell.
     assert!(fetch.contains("Tasks      2 / 8"), "{machine}: fetch task count: {fetch}");
+
+    // Cyan logo, yellow labels, in the right byte order: with red and blue swapped, each would
+    // come out as a colour that nothing on this screen has.
+    let colors = vm.screen_colors();
+    for code in [33, 36] {
+        let Color { r, g, b } = from_ansi(code).unwrap();
+        let count = |pixel: [u8; 3]| colors.get(&pixel).copied().unwrap_or(0);
+        // Any at all: the logo's thin strokes cover only about twenty pixels completely.
+        assert!(count([r, g, b]) > 0, "{machine}: nothing on screen in colour {code} after fetch");
+        assert_eq!(count([b, g, r]), 0, "{machine}: colour {code} drawn with red and blue swapped");
+    }
 
     let ps = vm.run("ps");
     let mut rows = ps.lines();

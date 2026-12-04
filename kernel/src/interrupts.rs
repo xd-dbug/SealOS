@@ -308,6 +308,8 @@ fn contain(
     stack_frame: &InterruptStackFrame,
     error_code: ErrorCode,
 ) -> Uncontained {
+    // The program may have been printing in colour; this report isn't its.
+    crate::framebuffer::reset_color();
     println!("EXCEPTION: {}", name);
     let mut external = false;
     match error_code {
@@ -403,6 +405,8 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     let _isr = IsrGuard::enter();
+    // As in `contain`.
+    crate::framebuffer::reset_color();
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed Address: {:?}", Cr2::read());
     println!("Error Code: {:?}", error_code);
