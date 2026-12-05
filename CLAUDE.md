@@ -27,7 +27,8 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   page-aligned `PT_LOAD` each for R-X, R--, RW-). `src/lib.rs` is the runtime (syscall wrappers
   mirroring `syscall.rs`'s ABI, `print!`, a panic handler that exits 101, `entry!` for a naked
   `_start`); `src/line.rs` is the shell's syscall-free line editor and parser and `src/commands.rs`
-  its built-in table and `exit`/`kill` argument rules (W6/W7, both tested on the host);
+  its built-in table and `exit`/`kill`/`hangman` argument rules (W6/W7, both tested on the host);
+  `src/hangman.rs` is the game's rules, board and word list (#73, syscall-free, host-tested);
   `src/abi.rs` holds the `SysInfo`/`TaskInfo` records `SYS_SYSINFO`/`SYS_TASKS` copy out, and the
   kernel compiles that same file as `kernel::abi` via `#[path]` (so it must stay `core`-only with
   no `crate::` paths); `src/report.rs` is what `fetch`/`ps` print (syscall-free, host-tested; colour
@@ -61,11 +62,12 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   QEMUs can run at once. **Opt-in binaries** (`test = false`, run with `cargo test --test
   <name>`): `stability` (the 5-minute run, #78; `SEAL_STABILITY_MS=<ms>` at build time shortens
   it) and `hang` (`SEAL_TEST_TIMEOUT=5 cargo test --test hang` must fail with 124).
-  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and six
+  `cargo test` from the repo root runs the runner's unit tests (test names, budgets) and seven
   host-side test files: `tests/ansi.rs` (`kernel/src/ansi.rs` and `color.rs`, via `#[path]`), `tests/user_elf.rs` (checks the
   built user ELFs with `readelf`, so needs binutils), `tests/shell_line.rs` (the shell's
   editor/parser, `user/src/line.rs` included with `#[path]`), `tests/shell_commands.rs`
-  (`user/src/commands.rs`, the same way), `tests/shell_report.rs` (`user/src/abi.rs` and
+  (`user/src/commands.rs`, the same way), `tests/hangman.rs` (`user/src/hangman.rs`, the same
+  way), `tests/shell_report.rs` (`user/src/abi.rs` and
   `user/src/report.rs`; it declares `abi` at its root because `report.rs` reaches it as
   `crate::abi`) and `tests/boot_image.rs` (#77: builds the image with
   `env!("CARGO_BIN_EXE_runner") --image-only`, boots it headless on QEMU `pc` and `q35` in
@@ -255,7 +257,7 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     ~0.06 ms a character under TCG, with IF=0).
   - `user/src/bin/shell.rs` (embedded as `programs::SHELL`) — prompt `seal> `, reads through
     `SYS_READ`, echoes what the line editor accepts, built-ins `help`, `echo`, `uptime`, `fetch`,
-    `ps`, `kill <id>`, `exit [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
+    `ps`, `kill <id>`, `hangman [n]`, `exit [code]` from one `commands::BUILTINS` table (exact, case-sensitive `find_builtin`); unknown
     names print `<name>: command not found`. The editor (`user/src/line.rs`) is ASCII-only with
     a fixed 100-byte line and 16 arguments. W7: bytes past the cap are *counted* (`overflow`), not
     stored or echoed; Enter on such a line is `Action::TooLong` (`line too long (max 100)`), and
@@ -264,6 +266,19 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `Action::EndOfInput` on an empty line (prints `exit`, exits 0) and ignored otherwise.
     `commands::exit_code`: digits only, `0..=u64::MAX`; signs (`+5`, `-1`), overflow, non-digits
     and two arguments are refused with distinct messages. No `run <program>` (single image).
+    Keys come one at a time from `Keys` (#73), the shell's one buffer for what `read` returned,
+    which `run` passes to built-ins that read keys themselves: a guess typed in the same burst as
+    `hangman<Enter>` must reach the game, not wait in `main`'s loop for the next prompt.
+  - `hangman [n]` (#73) — `user/src/hangman.rs` holds the rules: `Game` stores only the word and
+    a `u32` of tried letters (bit 0 = `a`), everything else (masked word, wrong guesses, lives,
+    won/lost) is worked out from them. `feed(byte)` → `Outcome`: ignored once the game is over,
+    Ctrl-C `Cancel`, uppercase folded to lowercase, non-letters `Ignore`, a letter already tried
+    `Repeat` (no life lost; checked before the letter is recorded), else `Correct`/`Wrong`, or
+    `Won`/`Lost` on the deciding guess; `MAX_LIVES = 6`. `render` draws the gallows with the word,
+    wrong letters (alphabetical: order isn't kept) and lives beside it, no trailing spaces.
+    `pick_word(seed)` takes a fixed `WORDS` list through SplitMix64's mixing step, since the
+    default seed, `uptime_ms()`, moves in 10 ms steps; `hangman <n>` replays a word
+    (`commands::hangman_seed`, the `exit` number rules).
   - `kernel/src/supervisor.rs` (W7, #62) — `kernel_main` → `run_shell` → `Supervisor::run(hlt)`;
     the boot task is the idle task (`yield_now` + `idle`). Any ending (exit with any code, a
     `kill`, or a fault) is reported and restarted; a kill (`Ended::Killed`) is not a crash; `MAX_QUICK_CRASHES = 3` crashes in a row (fault, or exit
@@ -305,7 +320,7 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   the screen (W9), so a headless boot (the boot-image test, a VM with `-serial`) shows why it
   stopped instead of just going quiet.
 - **Testing**: unit tests (`#[test_case]`) in the `lib.rs` and `main.rs` test binaries, plus
-  forty integration test binaries under `kernel/tests/` in the default suite and two opt-in ones
+  forty-one integration test binaries under `kernel/tests/` in the default suite and two opt-in ones
   (`stability`, `hang`; see "Build / run / test"), each with different semantics.
   Eight (`should_panic`, `stack_overflow`, `page_fault`, `isr_heap_safety`, `general_protection`,
   `ring3_page_fault`, `kernel_invalid_opcode`, `kernel_debug_ist`; also the opt-in `hang`) set
@@ -314,7 +329,7 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
   `#[test_case]`s **in name order, not file order**. Tests that assert an exact
   interleaving (`cooperative_yield`, `run_queue`, `task_exit`, `syscall_exit_yield`, `elf_exec`, `console`,
   `syscall_read`, `shell_session`, `shell_restart`, `shell_malformed_input`, `syscall_sysinfo`,
-  `shell_stretch_session`) call `scheduler::set_preemption(false)` after `kernel::init()`; a tick
+  `shell_stretch_session`, `hangman_session`) call `scheduler::set_preemption(false)` after `kernel::init()`; a tick
   would otherwise reorder them (`syscall_tasks` and `task_kill` set it per test). **Heap-allocating tests must go in an integration
   binary, not the lib unit-test binary**: the `memory.rs` frame-allocator tests corrupt the lib
   binary's heap for any test that runs after them (design-review item 15).
@@ -441,6 +456,12 @@ Three crates, not a Cargo workspace (all `edition = "2024"`):
     `Supervisor::run_once`, `help`, `fetch` and `ps` (checked by shape against the kernel's own
     values and `abi::cpu_brand`, with `fetch`'s colour sequences taken out), refused `kill`s, then `kill <shell id>`: `Ended::Killed`, heap
     and frames back to baseline, and the next run comes back to a prompt.
+  - `hangman_session.rs` — full init, preemption off; #73: `hangman 39` ("seal", pinned by a host
+    test) played in the embedded shell through `input::inject` against an exact transcript: a
+    guess typed ahead with the command reaches the game, a wrong guess, an uppercase repeat,
+    ignored keys, a win with a command typed after it (run at the next prompt), a loss, Ctrl-C,
+    refused seeds, and an unseeded game (word read back from what Ctrl-C gives away). It includes
+    `user/src/hangman.rs` with `#[path]`, so a mirror `Game` supplies the expected boards.
   - `stability.rs` — opt-in (`cargo test --test stability`), full init, **preemption on**; #78,
     the W9 deliverable: `Supervisor::run_once` cycles until `uptime_ms()` passes 300 000, rotating
     `Builtins` (help, echo, uptime, fetch, ps, `exit n`), `Malformed` (overlong line, control/DEL/
