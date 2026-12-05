@@ -320,7 +320,7 @@ fn shell_session(machine: &'static str) {
 
     let help = vm.run("help");
     assert!(help.starts_with("built-in commands:\n"), "{machine}: help: {help:?}");
-    for command in ["help", "echo [args]", "uptime", "fetch", "ps", "kill <id>", "exit [code]"] {
+    for command in ["help", "echo [args]", "uptime", "fetch", "ps", "kill <id>", "hangman [n]", "exit [code]"] {
         assert!(help.contains(&format!("  {command}")), "{machine}: help lacks {command}: {help:?}");
     }
 

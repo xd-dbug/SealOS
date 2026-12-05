@@ -107,6 +107,7 @@ const HELP: &str = "built-in commands:\n\
 \x20 fetch        show system information\n\
 \x20 ps           list running tasks\n\
 \x20 kill <id>    end a user task (ids from ps)\n\
+\x20 hangman [n]  guess a word one letter at a time (n fixes the word)\n\
 \x20 exit [code]  leave the shell (default code 0)\n";
 
 #[test_case]
