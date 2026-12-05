@@ -19,6 +19,7 @@
 
 pub mod abi;
 pub mod commands;
+pub mod hangman;
 pub mod line;
 pub mod report;
 
