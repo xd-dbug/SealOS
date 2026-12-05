@@ -1,5 +1,5 @@
 //! What a parsed command *means*: which built-in a name selects, and the
-//! rules for `exit`'s and `kill`'s arguments. Like `line.rs`, nothing but `core` and no
+//! rules for `exit`'s, `kill`'s and `hangman`'s arguments. Like `line.rs`, nothing but `core` and no
 //! syscalls, so the root crate's `tests/shell_commands.rs` can include it
 //! with `#[path]` and test it on the host; the shell (`bin/shell.rs`) does
 //! the printing and the syscalls. Keep it free of `crate::` paths.
@@ -14,6 +14,7 @@ pub enum Builtin {
     Fetch,
     Ps,
     Kill,
+    Hangman,
     Exit,
 }
 
@@ -34,6 +35,12 @@ pub const BUILTINS: &[BuiltinInfo] = &[
     BuiltinInfo { builtin: Builtin::Fetch, name: "fetch", usage: "fetch", about: "show system information" },
     BuiltinInfo { builtin: Builtin::Ps, name: "ps", usage: "ps", about: "list running tasks" },
     BuiltinInfo { builtin: Builtin::Kill, name: "kill", usage: "kill <id>", about: "end a user task (ids from ps)" },
+    BuiltinInfo {
+        builtin: Builtin::Hangman,
+        name: "hangman",
+        usage: "hangman [n]",
+        about: "guess a word one letter at a time (n fixes the word)",
+    },
     BuiltinInfo {
         builtin: Builtin::Exit,
         name: "exit",
@@ -108,8 +115,36 @@ pub fn kill_target(args: &[&str]) -> Result<u64, KillArgError> {
     }
 }
 
-/// Plain decimal digits (leading zeros fine) to a `u64`: `exit`'s code and
-/// `kill`'s id follow the same rules. Never returns `TooManyArgs`.
+/// Why `hangman`'s argument was refused. Same number rules as `exit` and
+/// `kill`: a seed that silently became a different number would give a
+/// different word than the one asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedArgError {
+    /// `hangman 1 2`.
+    TooManyArgs,
+    NotANumber,
+    Signed,
+    TooLarge,
+}
+
+/// `hangman`'s arguments to the seed that picks its word. None means
+/// `None`, for the shell to pick one; otherwise exactly one, plain decimal
+/// digits in `0..=u64::MAX`.
+pub fn hangman_seed(args: &[&str]) -> Result<Option<u64>, SeedArgError> {
+    match args {
+        [] => Ok(None),
+        [seed] => parse_code(seed).map(Some).map_err(|e| match e {
+            ExitArgError::Signed => SeedArgError::Signed,
+            ExitArgError::TooLarge => SeedArgError::TooLarge,
+            ExitArgError::NotANumber | ExitArgError::TooManyArgs => SeedArgError::NotANumber,
+        }),
+        _ => Err(SeedArgError::TooManyArgs),
+    }
+}
+
+/// Plain decimal digits (leading zeros fine) to a `u64`: `exit`'s code,
+/// `kill`'s id and `hangman`'s seed follow the same rules. Never returns
+/// `TooManyArgs`.
 fn parse_code(arg: &str) -> Result<u64, ExitArgError> {
     let digits = match arg.strip_prefix(['+', '-']) {
         Some(rest) if is_digits(rest) => return Err(ExitArgError::Signed),

@@ -1,13 +1,16 @@
 //! #63: what the shell's commands mean, tested on the host: built-in lookup
 //! (`find_builtin`) and the `exit` argument rules (`exit_code`); since the
-//! stretch commands (#68-#70), also `kill`'s (`kill_target`). Included
+//! stretch commands (#68-#70), also `kill`'s (`kill_target`), and since #73
+//! `hangman`'s seed (`hangman_seed`). Included
 //! from the user crate with `#[path]`, as `shell_line.rs` does `line.rs`.
 
 #[path = "../user/src/commands.rs"]
 #[allow(dead_code)]
 mod commands;
 
-use commands::{BUILTINS, Builtin, ExitArgError, KillArgError, exit_code, find_builtin, kill_target};
+use commands::{
+    BUILTINS, Builtin, ExitArgError, KillArgError, SeedArgError, exit_code, find_builtin, hangman_seed, kill_target,
+};
 
 #[test]
 fn every_listed_builtin_is_found_under_its_own_name() {
@@ -19,6 +22,7 @@ fn every_listed_builtin_is_found_under_its_own_name() {
     assert_eq!(find_builtin("fetch"), Some(Builtin::Fetch));
     assert_eq!(find_builtin("ps"), Some(Builtin::Ps));
     assert_eq!(find_builtin("kill"), Some(Builtin::Kill));
+    assert_eq!(find_builtin("hangman"), Some(Builtin::Hangman));
 }
 
 /// `help` prints `usage` in a 12-column field; a longer one would push its
@@ -46,7 +50,7 @@ fn builtin_names_are_unique() {
 fn near_miss_names_are_unknown() {
     for name in [
         "hel", "helpx", "HELP", "Help", "ech", "echo2", "exit0", "EXIT", "", "uptime!", "Fetch", "neofetch", "PS",
-        "pss", "kil", "killall",
+        "pss", "kil", "killall", "hangma", "Hangman", "hangman7",
     ] {
         assert_eq!(find_builtin(name), None, "{name:?} matched a builtin");
     }
@@ -118,4 +122,26 @@ fn kill_ids_follow_the_exit_number_rules() {
     for arg in ["abc", "1.5", "0x3", "", "-", "+-3", "shell"] {
         assert_eq!(kill_target(&[arg]), Err(KillArgError::NotANumber), "{arg:?}");
     }
+}
+
+/// No argument: the shell picks the seed.
+#[test]
+fn hangman_without_a_seed_leaves_it_to_the_shell() {
+    assert_eq!(hangman_seed(&[]), Ok(None));
+}
+
+/// The same number rules as `exit` and `kill`, and at most one seed.
+#[test]
+fn hangman_seeds_follow_the_exit_number_rules() {
+    assert_eq!(hangman_seed(&["0"]), Ok(Some(0)));
+    assert_eq!(hangman_seed(&["039"]), Ok(Some(39)));
+    assert_eq!(hangman_seed(&["18446744073709551615"]), Ok(Some(u64::MAX)));
+    assert_eq!(hangman_seed(&["18446744073709551616"]), Err(SeedArgError::TooLarge));
+    assert_eq!(hangman_seed(&["-1"]), Err(SeedArgError::Signed));
+    assert_eq!(hangman_seed(&["+3"]), Err(SeedArgError::Signed));
+    for arg in ["abc", "1.5", "0x3", "", "-", "+-3", "seal"] {
+        assert_eq!(hangman_seed(&[arg]), Err(SeedArgError::NotANumber), "{arg:?}");
+    }
+    assert_eq!(hangman_seed(&["1", "2"]), Err(SeedArgError::TooManyArgs));
+    assert_eq!(hangman_seed(&["abc", "def"]), Err(SeedArgError::TooManyArgs));
 }

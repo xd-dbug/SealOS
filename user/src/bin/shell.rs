@@ -16,7 +16,11 @@
 #![no_main]
 
 use seal_user::abi::{TaskInfo, cpu_brand};
-use seal_user::commands::{BUILTINS, Builtin, ExitArgError, KillArgError, exit_code, find_builtin, kill_target};
+use seal_user::commands::{
+    BUILTINS, Builtin, ExitArgError, KillArgError, SeedArgError, exit_code, find_builtin, hangman_seed,
+    kill_target,
+};
+use seal_user::hangman::{Game, Outcome, pick_word};
 use seal_user::line::{Action, Command, LINE_CAPACITY, LineEditor, Parsed, parse};
 use seal_user::report::{render_fetch, render_tasks};
 use seal_user::{Console, SyscallError, print, println, read, uptime_ms, write};
@@ -122,7 +126,66 @@ fn exit(command: &Command) {
     }
 }
 
-fn run(line: &str) {
+/// `hangman [n]`: one game, one key per guess, until it is won, lost or
+/// given up with Ctrl-C. The rules are `hangman::Game`'s; this is the part
+/// that reads keys and prints.
+///
+/// Keys come from the shell's own `Keys`, not a `read` of its own, so a
+/// guess typed in the same burst as `hangman<Enter>` reaches the game, and
+/// keys typed after the last guess are left for the next prompt.
+fn hangman(command: &Command, keys: &mut Keys) {
+    let seed = match hangman_seed(command.args()) {
+        Ok(Some(seed)) => seed,
+        // Mixed by `pick_word`, so the clock's 10 ms steps don't matter.
+        Ok(None) => uptime_ms(),
+        Err(SeedArgError::TooManyArgs) => return println!("hangman: one seed at most"),
+        Err(SeedArgError::NotANumber) => return println!("hangman: not a number: {}", command.args()[0]),
+        Err(SeedArgError::Signed) => return println!("hangman: no sign allowed: {}", command.args()[0]),
+        Err(SeedArgError::TooLarge) => return println!("hangman: too large: {}", command.args()[0]),
+    };
+    let mut game = Game::new(pick_word(seed));
+    println!("guess the word one letter at a time; Ctrl-C gives up");
+    let _ = game.render(&mut Console);
+    print!("guess: ");
+    loop {
+        // A broken console ends the game; `main`'s next read meets the same
+        // error and exits.
+        let Ok(byte) = keys.next() else {
+            println!();
+            return;
+        };
+        // The echo is the letter as the game took it (`E` counts as `e`).
+        let letter = byte.to_ascii_lowercase() as char;
+        match game.feed(byte) {
+            // Not a guess: nothing to echo, and the prompt is still there.
+            Outcome::Ignore => continue,
+            Outcome::Cancel => {
+                println!("^C");
+                return println!("the word was {}", game.word());
+            }
+            Outcome::Repeat => println!("{}\nalready tried {}", letter, letter),
+            Outcome::Correct | Outcome::Wrong => {
+                println!("{}", letter);
+                let _ = game.render(&mut Console);
+            }
+            Outcome::Won => {
+                println!("{}", letter);
+                let _ = game.render(&mut Console);
+                return println!("you win: {}", game.word());
+            }
+            Outcome::Lost => {
+                println!("{}", letter);
+                let _ = game.render(&mut Console);
+                return println!("you lose: the word was {}", game.word());
+            }
+        }
+        print!("guess: ");
+    }
+}
+
+/// `keys` is passed down for the built-ins that read keys of their own
+/// (`hangman`); the rest only need the line.
+fn run(line: &str, keys: &mut Keys) {
     match parse(line) {
         Parsed::Empty => {}
         Parsed::TooManyArgs => println!("too many arguments"),
@@ -133,58 +196,89 @@ fn run(line: &str) {
             Some(Builtin::Fetch) => fetch(),
             Some(Builtin::Ps) => ps(),
             Some(Builtin::Kill) => kill(&command),
+            Some(Builtin::Hangman) => hangman(&command, keys),
             Some(Builtin::Exit) => exit(&command),
             None => println!("{}: command not found", command.name),
         },
     }
 }
 
+/// The keys typed but not yet used, handed out one at a time. One `read` can
+/// return bytes typed after an Enter, and the command that Enter starts may
+/// want them. Left in a local variable of `main` they would be out of its
+/// reach, and would turn up at the next prompt instead.
+struct Keys {
+    buf: [u8; 16],
+    len: usize,
+    pos: usize,
+}
+
+impl Keys {
+    fn new() -> Self {
+        Keys {
+            buf: [0; 16],
+            len: 0,
+            pos: 0,
+        }
+    }
+
+    /// The next key. Asks the kernel only once every byte of the last `read`
+    /// is used up (reading sooner would overwrite the rest), and then blocks
+    /// until at least one key is waiting.
+    fn next(&mut self) -> Result<u8, SyscallError> {
+        if self.pos == self.len {
+            self.len = read(&mut self.buf)? as usize;
+            self.pos = 0;
+        }
+        let byte = self.buf[self.pos];
+        self.pos += 1;
+        Ok(byte)
+    }
+}
+
 fn main() -> u64 {
     let mut editor = LineEditor::new();
-    let mut input = [0u8; 16];
+    let mut keys = Keys::new();
     print!("{}", PROMPT);
     loop {
-        // Blocks until at least one key is waiting; may return several.
-        let Ok(count) = read(&mut input) else {
+        // Blocks until a key is waiting. Keys typed ahead while a command ran
+        // come out here next, so they belong to the next line.
+        let Ok(byte) = keys.next() else {
             return EXIT_NO_INPUT;
         };
-        // Every byte goes through the editor, including any that follow an
-        // Enter in the same read: type-ahead belongs to the next line.
-        for &byte in &input[..count as usize] {
-            match editor.feed(byte) {
-                Action::Echo(byte) => {
-                    let _ = write(&[byte]);
-                }
-                Action::Erase => {
-                    let _ = write(RUB_OUT);
-                }
-                Action::Submit => {
-                    println!();
-                    run(editor.line());
-                    editor.clear();
-                    print!("{}", PROMPT);
-                }
-                // The visible part of the line stays on screen above the
-                // error, so the user can see what didn't fit.
-                Action::TooLong => {
-                    println!();
-                    println!("line too long (max {})", LINE_CAPACITY);
-                    print!("{}", PROMPT);
-                }
-                // Shown the way a Unix terminal echoes it, after whatever
-                // was typed; nothing runs.
-                Action::Cancel => {
-                    println!("^C");
-                    print!("{}", PROMPT);
-                }
-                // Ctrl-D at an empty prompt reads as typing `exit`, the way
-                // bash shows it; ends with code 0.
-                Action::EndOfInput => {
-                    println!("exit");
-                    return 0;
-                }
-                Action::Ignore => {}
+        match editor.feed(byte) {
+            Action::Echo(byte) => {
+                let _ = write(&[byte]);
             }
+            Action::Erase => {
+                let _ = write(RUB_OUT);
+            }
+            Action::Submit => {
+                println!();
+                run(editor.line(), &mut keys);
+                editor.clear();
+                print!("{}", PROMPT);
+            }
+            // The visible part of the line stays on screen above the
+            // error, so the user can see what didn't fit.
+            Action::TooLong => {
+                println!();
+                println!("line too long (max {})", LINE_CAPACITY);
+                print!("{}", PROMPT);
+            }
+            // Shown the way a Unix terminal echoes it, after whatever
+            // was typed; nothing runs.
+            Action::Cancel => {
+                println!("^C");
+                print!("{}", PROMPT);
+            }
+            // Ctrl-D at an empty prompt reads as typing `exit`, the way
+            // bash shows it; ends with code 0.
+            Action::EndOfInput => {
+                println!("exit");
+                return 0;
+            }
+            Action::Ignore => {}
         }
     }
 }
